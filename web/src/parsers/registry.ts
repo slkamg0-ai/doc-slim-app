@@ -93,7 +93,7 @@ const TEXT_LIKE_EXTS = new Set([
   '.env',
 ]);
 
-const OFFICE_EXTS = new Set(['.docx', '.xlsx', '.xlsm', '.xls', '.pptx']);
+const OFFICE_EXTS = new Set(['.docx', '.xlsx', '.xlsm', '.xls', '.ods', '.pptx']);
 const HWP_EXTS = new Set(['.hwpx', '.hwp']);
 const PDF_EXTS = new Set(['.pdf']);
 const LEGACY_LOCAL_EXTS = new Set(['.doc', '.ppt']);
@@ -206,8 +206,8 @@ export async function convertFileInBrowser(
     }
 
     if (OFFICE_EXTS.has(ext)) {
+      const buf = await file.arrayBuffer();
       if (parserHooks.officeParsers) {
-        const buf = await file.arrayBuffer();
         const out = await parserHooks.officeParsers(filename, ext, buf, opts);
         return buildResultFromIR(
           filename,
@@ -219,16 +219,19 @@ export async function convertFileInBrowser(
           out.recommendLocal,
         );
       }
-      return buildWarningResult(
-        filename,
-        relativePath,
-        `Office parser not registered for ${ext}`,
-      );
+      const { parseDocx, parsePptx, parseSpreadsheet } = await import('./officeParsers');
+      const ir =
+        ext === '.docx'
+          ? await parseDocx(filename, buf)
+          : ext === '.pptx'
+            ? await parsePptx(filename, buf, opts)
+            : await parseSpreadsheet(filename, buf, opts);
+      return buildResultFromIR(filename, relativePath, ir, opts);
     }
 
     if (HWP_EXTS.has(ext)) {
+      const buf = await file.arrayBuffer();
       if (parserHooks.hwpParsers) {
-        const buf = await file.arrayBuffer();
         const out = await parserHooks.hwpParsers(filename, ext, buf, opts);
         return buildResultFromIR(
           filename,
@@ -240,17 +243,29 @@ export async function convertFileInBrowser(
           out.recommendLocal,
         );
       }
-      return buildWarningResult(
+      const { parseHwpx, parseHwpV5 } = await import('./hwpParsers');
+      if (ext === '.hwpx') {
+        const ir = await parseHwpx(filename, buf);
+        return buildResultFromIR(filename, relativePath, ir, opts);
+      }
+      const out = await parseHwpV5(filename, buf);
+      const hasBlocks = out.ir.blocks.length > 0;
+      return buildResultFromIR(
         filename,
         relativePath,
-        `HWP parser not registered for ${ext}`,
-        ext === '.hwp',
+        out.ir,
+        opts,
+        hasBlocks ? 'ok' : 'warning',
+        out.recommendLocal
+          ? 'HWP 바이너리 문서 — 로컬 엔진 연결 시 표·서식 완전 변환 지원'
+          : undefined,
+        out.recommendLocal,
       );
     }
 
     if (PDF_EXTS.has(ext)) {
+      const buf = await file.arrayBuffer();
       if (parserHooks.pdfParser) {
-        const buf = await file.arrayBuffer();
         const out = await parserHooks.pdfParser(filename, ext, buf, opts);
         return buildResultFromIR(
           filename,
@@ -262,10 +277,15 @@ export async function convertFileInBrowser(
           out.recommendLocal,
         );
       }
-      return buildWarningResult(
+      const { parsePdfBrowser } = await import('./pdfParser');
+      const out = await parsePdfBrowser(filename, buf, opts);
+      return buildResultFromIR(
         filename,
         relativePath,
-        'PDF parser not registered',
+        out.ir,
+        opts,
+        out.warning ? 'warning' : 'ok',
+        out.warning,
       );
     }
 
