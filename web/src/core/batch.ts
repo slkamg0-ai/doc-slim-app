@@ -23,6 +23,9 @@ export interface BatchItem {
   afterTokens: number;
   reductionPct: number;
   recommendLocal?: boolean;
+  outputExt?: string;
+  outputBase64?: string;
+  passthrough?: boolean;
 }
 
 export interface BatchSummary {
@@ -156,6 +159,9 @@ export async function runBatchConversion(
       item.afterTokens = res.afterTokens;
       item.reductionPct = res.reductionPct;
       item.recommendLocal = res.recommendLocal;
+      item.outputExt = res.outputExt ?? '.md';
+      item.outputBase64 = res.outputBase64;
+      item.passthrough = res.passthrough;
     } catch (err) {
       item.status = 'error';
       item.statusNote = err instanceof Error ? err.message : String(err);
@@ -219,12 +225,29 @@ function buildFolderTreeLines(paths: string[]): string[] {
 export function isExportableItem(item: BatchItem): boolean {
   return (
     (item.status === 'ok' || item.status === 'warning') &&
+    (item.markdown.trim().length > 0 || Boolean(item.outputBase64))
+  );
+}
+
+export function isMarkdownOutputItem(item: BatchItem): boolean {
+  return (
+    (item.status === 'ok' || item.status === 'warning') &&
+    !item.outputBase64 &&
     item.markdown.trim().length > 0
   );
 }
 
+export function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export function buildAiBundleMarkdown(items: BatchItem[]): string {
-  const exportable = items.filter(isExportableItem);
+  const exportable = items.filter(isMarkdownOutputItem);
   if (exportable.length === 0) {
     return '';
   }
@@ -255,12 +278,28 @@ export function buildAiBundleMarkdown(items: BatchItem[]): string {
   return `${header}\n${body}`.trimEnd() + '\n';
 }
 
-export function toMarkdownArchivePath(relativePath: string): string {
+export function toOutputArchivePath(
+  relativePath: string,
+  outputExt = '.md',
+): string {
   const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!normalized) return 'document.md';
-  return normalized.toLowerCase().endsWith('.md')
-    ? normalized
-    : `${normalized}.md`;
+  const ext = outputExt.startsWith('.') ? outputExt : `.${outputExt}`;
+  if (!normalized) return `document${ext}`;
+  if (ext === '.md') {
+    return normalized.toLowerCase().endsWith('.md')
+      ? normalized
+      : `${normalized}.md`;
+  }
+  const slashIdx = normalized.lastIndexOf('/');
+  const dir = slashIdx >= 0 ? normalized.slice(0, slashIdx + 1) : '';
+  const filename = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+  const dotIdx = filename.lastIndexOf('.');
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  return `${dir}${stem}${ext}`;
+}
+
+export function toMarkdownArchivePath(relativePath: string): string {
+  return toOutputArchivePath(relativePath, '.md');
 }
 
 function deduplicateArchivePath(
@@ -297,11 +336,16 @@ export async function buildZipArchive(items: BatchItem[]): Promise<Blob> {
   const usedPaths = new Set<string>();
 
   for (const item of exportable) {
+    const outExt = item.outputExt ?? '.md';
     const targetPath = deduplicateArchivePath(
-      toMarkdownArchivePath(item.relativePath),
+      toOutputArchivePath(item.relativePath, outExt),
       usedPaths,
     );
-    zip.file(targetPath, item.markdown);
+    if (item.outputBase64) {
+      zip.file(targetPath, base64ToBytes(item.outputBase64));
+    } else {
+      zip.file(targetPath, item.markdown);
+    }
   }
 
   return zip.generateAsync({ type: 'blob' });

@@ -662,6 +662,21 @@ export async function parseDocx(filename: string, buf: ArrayBuffer): Promise<Doc
 }
 
 /**
+ * Converts legacy .xls workbook bytes to modern .xlsx bytes in-browser using SheetJS.
+ */
+export async function convertXlsToXlsxBrowser(
+  buf: ArrayBuffer,
+): Promise<{ bytes: Uint8Array; sheetCount: number }> {
+  const xlsxMod = await import('xlsx');
+  const XLSX =
+    (xlsxMod as unknown as { default?: typeof xlsxMod }).default ?? xlsxMod;
+  const wb = XLSX.read(new Uint8Array(buf), { type: 'array', cellStyles: true });
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer | Uint8Array;
+  const bytes = out instanceof Uint8Array ? out : new Uint8Array(out);
+  return { bytes, sheetCount: wb.SheetNames.length };
+}
+
+/**
  * Parses XLSX/XLSM/XLS/ODS workbooks via SheetJS, returning evaluated values
  * and omitting hidden sheets, rows, and columns when includeHiddenSheets is false.
  */

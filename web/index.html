@@ -65,6 +65,13 @@
 
           <div class="options-bar" aria-label="변환 옵션">
             <label class="opt-select">
+              <span>변환 규칙</span>
+              <select id="opt-output-mode">
+                <option value="smart" selected>스마트 호환 (xls→xlsx, hwp→hwpx, 기타→md)</option>
+                <option value="all-md">전체 저토큰 (.md)</option>
+              </select>
+            </label>
+            <label class="opt-select">
               <span>표 형식</span>
               <select id="opt-table-format">
                 <option value="tsv" selected>TSV (최소 토큰)</option>
@@ -192,6 +199,25 @@
           </label>
           <div class="modal-actions">
             <button id="retry-health-btn" type="button" class="btn btn-primary">연결 재확인</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="modern-confirm-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>기존 .xlsx / .hwpx 파일 처리</h3>
+          <button id="close-modern-modal" type="button" class="btn-icon" aria-label="닫기">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="modern-confirm-desc" class="modal-note">
+            이미 현대 형식(.xlsx / .hwpx) 파일이 포함되어 있습니다. 원칙대로 원본을 유지할까요, 아니면 저토큰 .md로 변환할까요?
+          </p>
+          <div class="modal-actions">
+            <button id="modern-keep-btn" type="button" class="btn btn-primary">원본 그대로 유지 (원칙)</button>
+            <button id="modern-md-btn" type="button" class="btn btn-secondary">저토큰 .md로 변환</button>
+            <button id="modern-cancel-btn" type="button" class="btn btn-ghost">취소</button>
           </div>
         </div>
       </div>

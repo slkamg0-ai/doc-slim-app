@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .converter import IGNORED_DIR_NAMES, convert_bytes, convert_file_path, is_ignored_relpath
 from .ir import ConvertOptions, DEFAULT_CONVERT_OPTIONS
 from .ocr import is_winrt_ocr_available
+from .parsers.hwp_parser import HWP_TO_HWPX_EXE
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LOCALHOST_ORIGIN_RE = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$", re.IGNORECASE)
@@ -37,7 +39,7 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
 
 
 def _is_hwp_exe_available() -> bool:
-    return bool(shutil.which("hwp.exe") or shutil.which("Hwp.exe") or shutil.which("hwp"))
+    return bool(HWP_TO_HWPX_EXE.is_file() or shutil.which("hwp.exe") or shutil.which("Hwp.exe") or shutil.which("hwp"))
 
 
 def _build_allowed_origins(extra: list[str] | None = None) -> set[str]:
@@ -101,6 +103,17 @@ def _parse_convert_options(raw: dict[str, Any] | None) -> ConvertOptions:
     if table_fmt not in ("tsv", "markdown", "toon"):
         table_fmt = DEFAULT_CONVERT_OPTIONS.table_format
 
+    output_mode = raw.get("outputMode", raw.get("output_mode", DEFAULT_CONVERT_OPTIONS.output_mode))
+    if output_mode not in ("smart", "all-md"):
+        output_mode = DEFAULT_CONVERT_OPTIONS.output_mode
+
+    existing_modern = raw.get(
+        "existingModernAction",
+        raw.get("existing_modern_action", DEFAULT_CONVERT_OPTIONS.existing_modern_action),
+    )
+    if existing_modern not in ("keep", "to-md"):
+        existing_modern = DEFAULT_CONVERT_OPTIONS.existing_modern_action
+
     return ConvertOptions(
         table_format=table_fmt,
         clean_pdf_noise=bool(raw.get("cleanPdfNoise", raw.get("clean_pdf_noise", DEFAULT_CONVERT_OPTIONS.clean_pdf_noise))),
@@ -112,6 +125,8 @@ def _parse_convert_options(raw: dict[str, Any] | None) -> ConvertOptions:
         include_speaker_notes=bool(
             raw.get("includeSpeakerNotes", raw.get("include_speaker_notes", DEFAULT_CONVERT_OPTIONS.include_speaker_notes))
         ),
+        output_mode=output_mode,
+        existing_modern_action=existing_modern,
     )
 
 
@@ -125,9 +140,14 @@ def _to_client_result(res: dict[str, Any]) -> dict[str, Any]:
         "afterTokens": res["after_tokens"],
         "reductionPct": res["reduction_pct"],
         "ocrPages": res.get("ocr_pages", 0),
+        "outputExt": res.get("output_ext", ".md"),
     }
     if res.get("status_note"):
         out["statusNote"] = res["status_note"]
+    if res.get("output_base64"):
+        out["outputBase64"] = res["output_base64"]
+    if res.get("passthrough"):
+        out["passthrough"] = True
     return out
 
 
@@ -140,7 +160,7 @@ def _require_token(
         raise HTTPException(status_code=401, detail="Invalid or missing X-DocSlim-Token")
 
 
-def _safe_markdown_relpath(rel_path: str) -> Path:
+def _safe_markdown_relpath(rel_path: str, output_ext: str = ".md") -> Path:
     if "\x00" in rel_path:
         raise HTTPException(status_code=400, detail=f"Invalid relativePath: {rel_path}")
     normalized = rel_path.replace("\\", "/").strip("/")
@@ -150,9 +170,12 @@ def _safe_markdown_relpath(rel_path: str) -> Path:
     candidate = Path(*parts)
     if candidate.is_absolute() or candidate.drive:
         raise HTTPException(status_code=400, detail=f"Invalid relativePath: {rel_path}")
+    ext = output_ext if output_ext.startswith(".") else f".{output_ext}"
+    if ext not in (".md", ".xlsx", ".xlsm", ".hwpx"):
+        ext = ".md"
     if candidate.suffix:
-        return candidate.with_suffix(".md")
-    return Path(f"{candidate.as_posix()}.md")
+        return candidate.with_suffix(ext)
+    return Path(f"{candidate.as_posix()}{ext}")
 
 
 def _dedup_markdown_path(rel_md: Path, used_targets: set[str]) -> Path:
@@ -245,31 +268,46 @@ def _save_local_sync(base_dir: Path, mode: str, items: list[dict[str, Any]]) -> 
         used_targets: set[str] = set()
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for item in items:
-                rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-                unique_md = _dedup_markdown_path(rel_md, used_targets)
-                zf.writestr(unique_md.as_posix(), str(item.get("markdown") or ""))
+                out_ext = str(item.get("outputExt") or ".md")
+                rel_out = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"), out_ext)
+                unique_out = _dedup_markdown_path(rel_out, used_targets)
+                b64 = item.get("outputBase64")
+                if isinstance(b64, str) and b64:
+                    zf.writestr(unique_out.as_posix(), base64.b64decode(b64))
+                else:
+                    zf.writestr(unique_out.as_posix(), str(item.get("markdown") or ""))
         saved_paths.append(str(zip_path))
     elif mode == "flat":
         used_targets = set()
         for item in items:
-            rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-            unique_md = _dedup_markdown_path(Path(rel_md.name), used_targets)
-            target = (base_dir / unique_md).resolve()
+            out_ext = str(item.get("outputExt") or ".md")
+            rel_out = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"), out_ext)
+            unique_out = _dedup_markdown_path(Path(rel_out.name), used_targets)
+            target = (base_dir / unique_out).resolve()
             if base_dir not in target.parents:
                 raise HTTPException(status_code=400, detail="Unsafe output path")
-            target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
+            b64 = item.get("outputBase64")
+            if isinstance(b64, str) and b64:
+                target.write_bytes(base64.b64decode(b64))
+            else:
+                target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
             saved_paths.append(str(target))
     else:
         # "tree" / "per-file"
         used_targets = set()
         for item in items:
-            rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-            unique_md = _dedup_markdown_path(rel_md, used_targets)
-            target = (base_dir / unique_md).resolve()
+            out_ext = str(item.get("outputExt") or ".md")
+            rel_out = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"), out_ext)
+            unique_out = _dedup_markdown_path(rel_out, used_targets)
+            target = (base_dir / unique_out).resolve()
             if base_dir not in target.parents and target != base_dir:
                 raise HTTPException(status_code=400, detail="Unsafe output path")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
+            b64 = item.get("outputBase64")
+            if isinstance(b64, str) and b64:
+                target.write_bytes(base64.b64decode(b64))
+            else:
+                target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
             saved_paths.append(str(target))
 
     return saved_paths

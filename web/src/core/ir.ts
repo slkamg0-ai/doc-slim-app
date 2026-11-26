@@ -1,4 +1,6 @@
 export type TableFormat = 'tsv' | 'markdown' | 'toon';
+export type OutputMode = 'smart' | 'all-md';
+export type ExistingModernAction = 'keep' | 'to-md';
 
 export interface ConvertOptions {
   tableFormat: TableFormat;
@@ -7,6 +9,8 @@ export interface ConvertOptions {
   includeMeta: boolean;
   includeHiddenSheets: boolean;
   includeSpeakerNotes: boolean;
+  outputMode?: OutputMode;
+  existingModernAction?: ExistingModernAction;
 }
 
 export const DEFAULT_CONVERT_OPTIONS: ConvertOptions = {
@@ -16,6 +20,8 @@ export const DEFAULT_CONVERT_OPTIONS: ConvertOptions = {
   includeMeta: false,
   includeHiddenSheets: false,
   includeSpeakerNotes: true,
+  outputMode: 'all-md',
+  existingModernAction: 'keep',
 };
 
 export interface TableCell {

@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Union
 
 TableFormat = Literal["tsv", "markdown", "toon"]
+OutputMode = Literal["smart", "all-md"]
+ExistingModernAction = Literal["keep", "to-md"]
 
 
 @dataclass
@@ -16,6 +18,8 @@ class ConvertOptions:
     include_meta: bool = False
     include_hidden_sheets: bool = False
     include_speaker_notes: bool = True
+    output_mode: OutputMode = "all-md"
+    existing_modern_action: ExistingModernAction = "keep"
 
 
 DEFAULT_CONVERT_OPTIONS = ConvertOptions()

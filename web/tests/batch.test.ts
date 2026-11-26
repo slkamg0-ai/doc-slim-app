@@ -192,4 +192,55 @@ describe('Task 4: Batch Queue, AI Bundle, and Hybrid Routing', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('test_smart_mode_binary_zip_and_passthrough', async () => {
+    const sampleBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+    const b64 = btoa(String.fromCharCode(...sampleBytes));
+    const items: BatchItem[] = [
+      {
+        id: '1',
+        filename: 'budget.xls',
+        relativePath: 'sheets/budget.xls',
+        sizeBytes: 100,
+        ext: '.xls',
+        status: 'ok',
+        markdown: '> converted',
+        beforeTokens: 0,
+        afterTokens: 0,
+        reductionPct: 0,
+        outputExt: '.xlsx',
+        outputBase64: b64,
+        passthrough: false,
+      },
+      {
+        id: '2',
+        filename: 'notes.txt',
+        relativePath: 'docs/notes.txt',
+        sizeBytes: 20,
+        ext: '.txt',
+        status: 'ok',
+        markdown: 'hello world',
+        beforeTokens: 10,
+        afterTokens: 5,
+        reductionPct: 50,
+        outputExt: '.md',
+      },
+    ];
+
+    const blob = await buildZipArchive(items);
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const names = Object.values(zip.files)
+      .filter((f) => !f.dir)
+      .map((f) => f.name)
+      .sort();
+
+    expect(names).toEqual(['docs/notes.txt.md', 'sheets/budget.xlsx']);
+    const binOut = await zip.file('sheets/budget.xlsx')!.async('uint8array');
+    expect(Array.from(binOut)).toEqual(Array.from(sampleBytes));
+
+    // AI bundle should only include markdown items, not binary passthrough/xlsx
+    const bundle = buildAiBundleMarkdown(items);
+    expect(bundle).toContain('=== FILE: docs/notes.txt ===');
+    expect(bundle).not.toContain('=== FILE: sheets/budget.xls ===');
+  });
 });

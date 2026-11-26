@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 from .ir import ConvertOptions, DEFAULT_CONVERT_OPTIONS
 from .parsers import ParseResult
-from .parsers.hwp_parser import parse_hwp_bytes, parse_hwpx_bytes
+from .parsers.hwp_parser import convert_hwp_to_hwpx_bytes, parse_hwp_bytes, parse_hwpx_bytes
 from .parsers.office_parser import (
+    convert_xls_to_xlsx_bytes,
     parse_docx_bytes,
     parse_pptx_bytes,
     parse_xls_bytes,
@@ -106,11 +108,94 @@ def convert_bytes(
     opts: ConvertOptions | None = None,
     rel_path: str | None = None,
 ) -> dict:
-    """Convert in-memory document bytes into optimized Markdown + token metrics."""
+    """Convert in-memory document bytes into optimized Markdown or smart modern binary format."""
     effective_rel = rel_path if rel_path is not None else filename
     options = opts or DEFAULT_CONVERT_OPTIONS
+    ext = Path(filename).suffix.lower()
 
     try:
+        if options.output_mode == "smart":
+            if ext == ".xls":
+                xlsx_bytes, sheet_count = convert_xls_to_xlsx_bytes(data)
+                b64 = base64.b64encode(xlsx_bytes).decode("ascii")
+                preview = (
+                    f"> [스마트 변환] `{filename}` → `.xlsx` 변환 완료 (시트 {sheet_count}개, {len(xlsx_bytes):,} bytes)\n"
+                    f"> 원본 엑셀 구조를 유지한 현대 `.xlsx` 파일로 저장/다운로드할 수 있습니다."
+                )
+                return {
+                    "filename": filename,
+                    "relative_path": effective_rel,
+                    "status": "ok",
+                    "status_note": ".xls → .xlsx 변환 완료",
+                    "markdown": preview,
+                    "before_tokens": 0,
+                    "after_tokens": 0,
+                    "reduction_pct": 0.0,
+                    "ocr_pages": 0,
+                    "output_ext": ".xlsx",
+                    "output_base64": b64,
+                    "passthrough": False,
+                }
+
+            if ext == ".hwp":
+                hwpx_bytes = convert_hwp_to_hwpx_bytes(filename, data)
+                if hwpx_bytes is not None:
+                    b64 = base64.b64encode(hwpx_bytes).decode("ascii")
+                    preview = (
+                        f"> [스마트 변환] `{filename}` → `.hwpx` 무손실 변환 완료 ({len(hwpx_bytes):,} bytes)\n"
+                        f"> 한글 원본 서식을 유지한 `.hwpx` 파일로 저장/다운로드할 수 있습니다."
+                    )
+                    return {
+                        "filename": filename,
+                        "relative_path": effective_rel,
+                        "status": "ok",
+                        "status_note": ".hwp → .hwpx 변환 완료",
+                        "markdown": preview,
+                        "before_tokens": 0,
+                        "after_tokens": 0,
+                        "reduction_pct": 0.0,
+                        "ocr_pages": 0,
+                        "output_ext": ".hwpx",
+                        "output_base64": b64,
+                        "passthrough": False,
+                    }
+                # Fallback to Markdown if hwp-to-hwpx.exe is not installed or failed
+                parsed = parse_hwp_bytes(filename, data, options)
+                serialized = serialize_doc_ir(parsed.ir, options)
+                return {
+                    "filename": filename,
+                    "relative_path": effective_rel,
+                    "status": "warning",
+                    "status_note": parsed.warning or "hwp-to-hwpx.exe 미감지 — .md로 대체 변환",
+                    "markdown": serialized["markdown"],
+                    "before_tokens": serialized["before_tokens"],
+                    "after_tokens": serialized["after_tokens"],
+                    "reduction_pct": serialized["reduction_pct"],
+                    "ocr_pages": parsed.ocr_pages,
+                    "output_ext": ".md",
+                }
+
+            if ext in (".xlsx", ".xlsm", ".hwpx") and options.existing_modern_action == "keep":
+                b64 = base64.b64encode(data).decode("ascii")
+                preview = (
+                    f"> [원본 유지] `{filename}` ({ext}, {len(data):,} bytes)\n"
+                    f"> 이미 현대 표준 형식이므로 변형 없이 그대로 유지합니다."
+                )
+                return {
+                    "filename": filename,
+                    "relative_path": effective_rel,
+                    "status": "ok",
+                    "status_note": f"원본 {ext} 유지",
+                    "markdown": preview,
+                    "before_tokens": 0,
+                    "after_tokens": 0,
+                    "reduction_pct": 0.0,
+                    "ocr_pages": 0,
+                    "output_ext": ext,
+                    "output_base64": b64,
+                    "passthrough": True,
+                }
+
         parsed = _dispatch_parse(filename, data, options)
         serialized = serialize_doc_ir(parsed.ir, options)
         status = "warning" if parsed.warning else "ok"
@@ -124,6 +209,7 @@ def convert_bytes(
             "after_tokens": serialized["after_tokens"],
             "reduction_pct": serialized["reduction_pct"],
             "ocr_pages": parsed.ocr_pages,
+            "output_ext": ".md",
         }
     except Exception as exc:
         return _error_result(filename, effective_rel, str(exc) or exc.__class__.__name__)

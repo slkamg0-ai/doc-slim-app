@@ -63,6 +63,8 @@ export function parseTokenFromHash(): string | null {
 export interface LocalSaveItem {
   relativePath: string;
   markdown: string;
+  outputExt?: string;
+  outputBase64?: string;
 }
 
 export class LocalEngineError extends Error {

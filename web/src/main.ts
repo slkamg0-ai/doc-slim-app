@@ -1,16 +1,19 @@
 import {
+  base64ToBytes,
   buildAiBundleMarkdown,
   buildZipArchive,
   isExportableItem,
   runBatchConversion,
   summarizeBatch,
-  toMarkdownArchivePath,
+  toOutputArchivePath,
   type BatchInputItem,
   type BatchItem,
 } from './core/batch';
 import {
   DEFAULT_CONVERT_OPTIONS,
   type ConvertOptions,
+  type ExistingModernAction,
+  type OutputMode,
   type TableFormat,
 } from './core/ir';
 import {
@@ -52,12 +55,20 @@ const pickFilesBtn = document.getElementById('pick-files-btn') as HTMLButtonElem
 const pickFolderBtn = document.getElementById('pick-folder-btn') as HTMLButtonElement;
 const pickLocalFolderBtn = document.getElementById('pick-local-folder-btn') as HTMLButtonElement;
 
+const optOutputMode = document.getElementById('opt-output-mode') as HTMLSelectElement;
 const optTableFormat = document.getElementById('opt-table-format') as HTMLSelectElement;
 const optCleanPdf = document.getElementById('opt-clean-pdf') as HTMLInputElement;
 const optRemoveEmpty = document.getElementById('opt-remove-empty') as HTMLInputElement;
 const optIncludeMeta = document.getElementById('opt-include-meta') as HTMLInputElement;
 const optHiddenSheets = document.getElementById('opt-hidden-sheets') as HTMLInputElement;
 const optSpeakerNotes = document.getElementById('opt-speaker-notes') as HTMLInputElement;
+
+const modernConfirmModal = document.getElementById('modern-confirm-modal') as HTMLDialogElement;
+const closeModernModalBtn = document.getElementById('close-modern-modal') as HTMLButtonElement;
+const modernConfirmDesc = document.getElementById('modern-confirm-desc') as HTMLParagraphElement;
+const modernKeepBtn = document.getElementById('modern-keep-btn') as HTMLButtonElement;
+const modernMdBtn = document.getElementById('modern-md-btn') as HTMLButtonElement;
+const modernCancelBtn = document.getElementById('modern-cancel-btn') as HTMLButtonElement;
 
 const statCounts = document.getElementById('stat-counts') as HTMLElement;
 const statTokens = document.getElementById('stat-tokens') as HTMLElement;
@@ -89,9 +100,11 @@ function showToast(message: string): void {
   }, 2400);
 }
 
-function getCurrentOptions(): ConvertOptions {
+function getCurrentOptions(existingModernAction: ExistingModernAction = 'keep'): ConvertOptions {
   return {
     ...DEFAULT_CONVERT_OPTIONS,
+    outputMode: (optOutputMode.value as OutputMode) || 'smart',
+    existingModernAction,
     tableFormat: optTableFormat.value as TableFormat,
     cleanPdfNoise: optCleanPdf.checked,
     removeEmptyRows: optRemoveEmpty.checked,
@@ -99,6 +112,38 @@ function getCurrentOptions(): ConvertOptions {
     includeHiddenSheets: optHiddenSheets.checked,
     includeSpeakerNotes: optSpeakerNotes.checked,
   };
+}
+
+function askModernFilesAction(modernCount: number | null): Promise<ExistingModernAction | null> {
+  modernConfirmDesc.textContent =
+    modernCount !== null
+      ? `이미 현대 형식(.xlsx / .hwpx) 파일 ${modernCount}개가 포함되어 있습니다. 원칙대로 원본을 유지할까요, 아니면 저토큰 .md로 변환할까요?`
+      : '로컬 폴더에 이미 현대 형식(.xlsx / .hwpx) 파일이 포함된 경우 어떻게 처리할까요? (원칙: 원본 유지)';
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (choice: ExistingModernAction | null): void => {
+      if (settled) return;
+      settled = true;
+      modernKeepBtn.removeEventListener('click', onKeep);
+      modernMdBtn.removeEventListener('click', onMd);
+      modernCancelBtn.removeEventListener('click', onCancel);
+      closeModernModalBtn.removeEventListener('click', onCancel);
+      modernConfirmModal.removeEventListener('cancel', onCancel);
+      if (modernConfirmModal.open) modernConfirmModal.close();
+      resolve(choice);
+    };
+    const onKeep = (): void => finish('keep');
+    const onMd = (): void => finish('to-md');
+    const onCancel = (): void => finish(null);
+
+    modernKeepBtn.addEventListener('click', onKeep);
+    modernMdBtn.addEventListener('click', onMd);
+    modernCancelBtn.addEventListener('click', onCancel);
+    closeModernModalBtn.addEventListener('click', onCancel);
+    modernConfirmModal.addEventListener('cancel', onCancel);
+    modernConfirmModal.showModal();
+  });
 }
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -270,12 +315,17 @@ function renderPreview(): void {
   }
 
   selectedItemId = selected.id;
-  previewMeta.textContent = `${selected.relativePath} · ${selected.beforeTokens.toLocaleString()} → ${selected.afterTokens.toLocaleString()} 토큰 (-${selected.reductionPct}%)`;
+  const outExt = selected.outputExt ?? '.md';
+  previewMeta.textContent = selected.outputBase64
+    ? `${selected.relativePath} · 출력 형식: ${outExt} (${selected.passthrough ? '원본 유지' : '스마트 변환'})`
+    : `${selected.relativePath} · ${selected.beforeTokens.toLocaleString()} → ${selected.afterTokens.toLocaleString()} 토큰 (-${selected.reductionPct}%)`;
   previewCode.textContent =
     selected.markdown || selected.statusNote || '(변환된 텍스트가 없습니다)';
-  const canExport = selected.markdown.trim().length > 0;
-  copyPreviewBtn.disabled = !canExport;
-  downloadPreviewBtn.disabled = !canExport;
+  const canCopy = !selected.outputBase64 && selected.markdown.trim().length > 0;
+  const canDownload = Boolean(selected.outputBase64) || selected.markdown.trim().length > 0;
+  copyPreviewBtn.disabled = !canCopy;
+  downloadPreviewBtn.disabled = !canDownload;
+  downloadPreviewBtn.textContent = `${outExt} 저장`;
 }
 
 function renderAll(): void {
@@ -284,10 +334,34 @@ function renderAll(): void {
   renderPreview();
 }
 
+function countModernOfficeFiles(inputs: BatchInputItem[]): number {
+  let count = 0;
+  for (const item of inputs) {
+    const lower = item.file.name.toLowerCase();
+    if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.hwpx')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 async function processInputs(inputs: BatchInputItem[]): Promise<void> {
   if (inputs.length === 0) return;
 
-  const opts = getCurrentOptions();
+  let modernAction: ExistingModernAction = 'keep';
+  if ((optOutputMode.value as OutputMode) === 'smart') {
+    const modernCount = countModernOfficeFiles(inputs);
+    if (modernCount > 0) {
+      const choice = await askModernFilesAction(modernCount);
+      if (!choice) {
+        showToast('변환을 취소했습니다.');
+        return;
+      }
+      modernAction = choice;
+    }
+  }
+
+  const opts = getCurrentOptions(modernAction);
   const { items } = await runBatchConversion(inputs, opts, {
     localClient,
     localConnected,
@@ -434,7 +508,16 @@ pickLocalFolderBtn.addEventListener('click', async (e) => {
   try {
     const dir = await localClient.pickFolder();
     if (!dir) return;
-    const results = await localClient.convertLocalFolder(dir, getCurrentOptions());
+    let modernAction: ExistingModernAction = 'keep';
+    if ((optOutputMode.value as OutputMode) === 'smart') {
+      const choice = await askModernFilesAction(null);
+      if (!choice) {
+        showToast('로컬 폴더 변환을 취소했습니다.');
+        return;
+      }
+      modernAction = choice;
+    }
+    const results = await localClient.convertLocalFolder(dir, getCurrentOptions(modernAction));
     batchItems = results.map((r, idx) => ({
       id: `local-${Date.now()}-${idx}`,
       filename: r.filename,
@@ -449,6 +532,9 @@ pickLocalFolderBtn.addEventListener('click', async (e) => {
       afterTokens: r.afterTokens,
       reductionPct: r.reductionPct,
       recommendLocal: r.recommendLocal,
+      outputExt: r.outputExt ?? '.md',
+      outputBase64: r.outputBase64,
+      passthrough: r.passthrough,
     }));
     selectedItemId = batchItems[0]?.id ?? null;
     renderAll();
@@ -497,7 +583,12 @@ saveLocalBtn.addEventListener('click', async () => {
     const res = await localClient.saveLocal(
       dir,
       'per-file',
-      exportable.map((i) => ({ relativePath: i.relativePath, markdown: i.markdown })),
+      exportable.map((i) => ({
+        relativePath: i.relativePath,
+        markdown: i.markdown,
+        outputExt: i.outputExt,
+        outputBase64: i.outputBase64,
+      })),
     );
     showToast(`로컬 폴더에 ${res.savedPaths.length}개 파일 저장 완료`);
   } catch (err) {
@@ -535,14 +626,24 @@ copyPreviewBtn.addEventListener('click', async () => {
 });
 
 downloadPreviewBtn.addEventListener('click', () => {
-  const text = previewCode.textContent ?? '';
-  if (!text) return;
+  if (previewMode === 'bundle') {
+    const text = previewCode.textContent ?? '';
+    if (!text) return;
+    downloadBlob(new Blob([text], { type: 'text/markdown;charset=utf-8' }), '_AI_BUNDLE.md');
+    return;
+  }
+  const selected = batchItems.find((i) => i.id === selectedItemId);
+  if (!selected) return;
+  const outExt = selected.outputExt ?? '.md';
   const filename =
-    previewMode === 'bundle'
-      ? '_AI_BUNDLE.md'
-      : toMarkdownArchivePath(
-          batchItems.find((i) => i.id === selectedItemId)?.filename ?? 'output.md',
-        ).split('/').pop() ?? 'output.md';
+    toOutputArchivePath(selected.filename, outExt).split('/').pop() ?? `output${outExt}`;
+  if (selected.outputBase64) {
+    const bytes = base64ToBytes(selected.outputBase64);
+    downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }), filename);
+    return;
+  }
+  const text = selected.markdown;
+  if (!text) return;
   downloadBlob(new Blob([text], { type: 'text/markdown;charset=utf-8' }), filename);
 });
 

@@ -140,6 +140,47 @@ def parse_xlsx_bytes(filename: str, data: bytes, opts: ConvertOptions) -> ParseR
         wb.close()
 
 
+def convert_xls_to_xlsx_bytes(data: bytes) -> tuple[bytes, int]:
+    """Convert legacy .xls bytes to modern .xlsx bytes preserving sheets, values, and dates."""
+    wb_xls = xlrd.open_workbook(file_contents=data)
+    wb_xlsx = openpyxl.Workbook()
+    # Remove default empty sheet when source has sheets
+    if wb_xls.nsheets > 0:
+        wb_xlsx.remove(wb_xlsx.active)
+
+    for sheet in wb_xls.sheets():
+        ws = wb_xlsx.create_sheet(title=sheet.name[:31] or "Sheet")
+        if sheet.visibility != 0:
+            ws.sheet_state = "hidden"
+        for r in range(sheet.nrows):
+            for c in range(sheet.ncols):
+                cell = sheet.cell(r, c)
+                val = cell.value
+                if cell.ctype == xlrd.XL_CELL_DATE:
+                    try:
+                        val = xlrd.xldate_as_datetime(val, wb_xls.datemode)
+                    except Exception:
+                        pass
+                elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                    val = bool(val)
+                elif cell.ctype == xlrd.XL_CELL_EMPTY:
+                    continue
+                ws.cell(row=r + 1, column=c + 1, value=val)
+        for rlo, rhi, clo, chi in getattr(sheet, "merged_cells", []):
+            if rhi > rlo and chi > clo:
+                ws.merge_cells(
+                    start_row=rlo + 1,
+                    start_column=clo + 1,
+                    end_row=rhi,
+                    end_column=chi,
+                )
+
+    buf = io.BytesIO()
+    wb_xlsx.save(buf)
+    wb_xlsx.close()
+    return buf.getvalue(), wb_xls.nsheets
+
+
 def parse_xls_bytes(filename: str, data: bytes, opts: ConvertOptions) -> ParseResult:
     """Parse legacy .xls using xlrd."""
     wb = xlrd.open_workbook(file_contents=data)

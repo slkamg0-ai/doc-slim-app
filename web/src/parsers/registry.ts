@@ -13,6 +13,9 @@ export interface ConvertResult {
   afterTokens: number;
   reductionPct: number;
   recommendLocal?: boolean;
+  outputExt?: string;
+  outputBase64?: string;
+  passthrough?: boolean;
 }
 
 export interface BrowserParserOutput {
@@ -172,6 +175,16 @@ function buildWarningResult(
   };
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
 export async function convertFileInBrowser(
   file: File,
   relativePath: string,
@@ -179,8 +192,52 @@ export async function convertFileInBrowser(
 ): Promise<ConvertResult> {
   const filename = file.name;
   const ext = getExtension(filename);
+  const outputMode = opts.outputMode ?? 'all-md';
+  const existingModernAction = opts.existingModernAction ?? 'keep';
 
   try {
+    if (outputMode === 'smart') {
+      if (ext === '.xls') {
+        const buf = await file.arrayBuffer();
+        const { convertXlsToXlsxBrowser } = await import('./officeParsers');
+        const { bytes, sheetCount } = await convertXlsToXlsxBrowser(buf);
+        return {
+          filename,
+          relativePath,
+          status: 'ok',
+          statusNote: '.xls → .xlsx 변환 완료',
+          markdown: `> [스마트 변환] \`${filename}\` → \`.xlsx\` 변환 완료 (시트 ${sheetCount}개, ${bytes.byteLength.toLocaleString()} bytes)\n> 원본 엑셀 구조를 유지한 현대 \`.xlsx\` 파일로 저장/다운로드할 수 있습니다.`,
+          beforeTokens: 0,
+          afterTokens: 0,
+          reductionPct: 0,
+          outputExt: '.xlsx',
+          outputBase64: bytesToBase64(bytes),
+          passthrough: false,
+        };
+      }
+
+      if (
+        (ext === '.xlsx' || ext === '.xlsm' || ext === '.hwpx') &&
+        existingModernAction === 'keep'
+      ) {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        return {
+          filename,
+          relativePath,
+          status: 'ok',
+          statusNote: `원본 ${ext} 유지`,
+          markdown: `> [원본 유지] \`${filename}\` (${ext}, ${bytes.byteLength.toLocaleString()} bytes)\n> 이미 현대 표준 형식이므로 변형 없이 그대로 유지합니다.`,
+          beforeTokens: 0,
+          afterTokens: 0,
+          reductionPct: 0,
+          outputExt: ext,
+          outputBase64: bytesToBase64(bytes),
+          passthrough: true,
+        };
+      }
+    }
+
     if (TEXT_LIKE_EXTS.has(ext)) {
       const text = await file.text();
       const ir = parseTextLike(filename, ext, text);

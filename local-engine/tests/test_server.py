@@ -324,3 +324,44 @@ def test_convert_folder_prunes_ignored_directories(tmp_path: Path) -> None:
     assert res.status_code == 200
     rel_paths = [r["relativePath"] for r in res.json()["results"]]
     assert rel_paths == ["src/main.txt"]
+
+
+def test_smart_mode_keeps_existing_xlsx_and_saves_binary(tmp_path: Path) -> None:
+    import base64
+
+    token = "valid-token"
+    app = create_app(session_token=token)
+    client = TestClient(app)
+
+    fake_xlsx = b"PK\x03\x04fake-xlsx-content"
+    res = client.post(
+        "/api/convert/upload",
+        files={"file": ("budget.xlsx", fake_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"options": json.dumps({"outputMode": "smart", "existingModernAction": "keep"})},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["outputExt"] == ".xlsx"
+    assert body["passthrough"] is True
+    assert base64.b64decode(body["outputBase64"]) == fake_xlsx
+
+    out_dir = tmp_path / "smart_out"
+    save_res = client.post(
+        "/api/save",
+        headers={"X-DocSlim-Token": token},
+        json={
+            "dir": str(out_dir),
+            "mode": "tree",
+            "items": [
+                {
+                    "relativePath": "sub/budget.xlsx",
+                    "markdown": body["markdown"],
+                    "outputExt": body["outputExt"],
+                    "outputBase64": body["outputBase64"],
+                }
+            ],
+        },
+    )
+    assert save_res.status_code == 200
+    assert (out_dir / "sub" / "budget.xlsx").read_bytes() == fake_xlsx

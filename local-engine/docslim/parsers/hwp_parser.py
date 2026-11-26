@@ -390,24 +390,48 @@ def _extract_hwp5_section_paragraphs(section_bytes: bytes) -> list[str]:
     return paragraphs
 
 
-def _try_external_hwp_to_hwpx(filename: str, data: bytes, opts: ConvertOptions) -> ParseResult | None:
+def convert_hwp_to_hwpx_bytes(filename: str, data: bytes) -> bytes | None:
+    """Convert legacy .hwp bytes to .hwpx bytes using local hwp-to-hwpx.exe in a temp dir."""
     if not HWP_TO_HWPX_EXE.is_file():
         return None
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            in_path = Path(tmp_dir) / "input.hwp"
-            out_path = Path(tmp_dir) / "output.hwpx"
+            tmp_path = Path(tmp_dir)
+            in_dir = tmp_path / "in"
+            out_dir = tmp_path / "out"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(filename).name
+            if not safe_name.lower().endswith(".hwp"):
+                safe_name = "input.hwp"
+            in_path = in_dir / safe_name
             in_path.write_bytes(data)
             proc = subprocess.run(
-                [str(HWP_TO_HWPX_EXE), str(in_path), str(out_path)],
+                [
+                    str(HWP_TO_HWPX_EXE),
+                    str(in_dir),
+                    "--output",
+                    str(out_dir),
+                    "--timeout-seconds",
+                    "45",
+                ],
                 capture_output=True,
-                timeout=30,
+                timeout=60,
                 creationflags=_CREATE_NO_WINDOW,
             )
-            if proc.returncode == 0 and out_path.is_file():
-                return parse_hwpx_bytes(filename, out_path.read_bytes(), opts)
+            if proc.returncode == 0:
+                candidates = sorted(out_dir.rglob("*.hwpx"))
+                if candidates:
+                    return candidates[0].read_bytes()
     except Exception:
         return None
+    return None
+
+
+def _try_external_hwp_to_hwpx(filename: str, data: bytes, opts: ConvertOptions) -> ParseResult | None:
+    hwpx_bytes = convert_hwp_to_hwpx_bytes(filename, data)
+    if hwpx_bytes is not None:
+        return parse_hwpx_bytes(filename, hwpx_bytes, opts)
     return None
 
 
