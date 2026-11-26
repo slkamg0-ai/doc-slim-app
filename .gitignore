@@ -1,0 +1,8 @@
+node_modules/
+web/dist/
+.superpowers/
+local-engine/.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
