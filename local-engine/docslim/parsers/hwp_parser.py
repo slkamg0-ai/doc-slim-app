@@ -27,7 +27,7 @@ _DIFSECT = 0xFFFFFFFC
 _NOSTREAM = 0xFFFFFFFF
 
 _EXTENDED_HWP_CTRL_CHARS = frozenset(
-    {0x0001, 0x0002, 0x0003, 0x000B, 0x000C, *range(0x000E, 0x0018)}
+    {0x0001, 0x0002, 0x0003, *range(0x0004, 0x000A), 0x000B, 0x000C, *range(0x000E, 0x0018)}
 )
 
 
@@ -346,15 +346,15 @@ def _decode_hwp_para_text(payload: bytes) -> str:
     total = len(payload)
     while i + 1 < total:
         code = struct.unpack_from("<H", payload, i)[0]
+        if code == 0x0009:
+            chars.append("\t")
+            i += 16
+            continue
         if code in _EXTENDED_HWP_CTRL_CHARS:
             i += 16
             continue
         if code in (0x000A, 0x000D):
             chars.append("\n")
-            i += 2
-            continue
-        if code == 0x0009:
-            chars.append("\t")
             i += 2
             continue
         if code < 0x0020:

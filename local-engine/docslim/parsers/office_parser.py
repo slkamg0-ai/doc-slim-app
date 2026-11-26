@@ -285,8 +285,8 @@ def _parse_docx_table(tbl_elem) -> TableBlock | None:
                     is_header=True if r_idx == 0 else None,
                 )
             )
-        if cells:
-            table_rows.append(cells)
+        # Always append even if all cells were skipped (fully vMerged row) to preserve row indices
+        table_rows.append(cells)
 
     return TableBlock(rows=table_rows, has_header=True) if table_rows else None
 

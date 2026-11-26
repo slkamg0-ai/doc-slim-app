@@ -302,3 +302,152 @@ def test_rtf_epub_ods_and_standalone_image() -> None:
     assert img_res["status"] == "ok"
     assert img_res["ocr_pages"] == 1
     assert "IMG_OCR_OK" in img_res["markdown"]
+
+
+def _build_minimal_ole2(entries: list[dict], stream_payloads: dict[int, bytes]) -> bytes:
+    """Construct a minimal valid 512-byte-sector OLE2/CFB file for testing."""
+    import struct
+
+    sector_size = 512
+    # Layout:
+    # Sector 0: FAT
+    # Sector 1: Directory (4 entries * 128 bytes = 512 bytes)
+    # Sector 2..N: Stream sectors (each stream >= 4096 or we set mini_cutoff = 0)
+    fat = [0xFFFFFFFF] * 128
+    fat[0] = 0xFFFFFFFD  # FATSECT
+    fat[1] = 0xFFFFFFFE  # ENDOFCHAIN (Directory)
+
+    next_sector = 2
+    data_sectors: list[bytes] = []
+    for idx, ent in enumerate(entries):
+        payload = stream_payloads.get(idx)
+        if payload is not None and len(payload) > 0:
+            ent["start_sector"] = next_sector
+            ent["size"] = len(payload)
+            num_secs = (len(payload) + sector_size - 1) // sector_size
+            for s in range(num_secs):
+                chunk = payload[s * sector_size : (s + 1) * sector_size]
+                data_sectors.append(chunk.ljust(sector_size, b"\x00"))
+                fat[next_sector + s] = (
+                    0xFFFFFFFE if s == num_secs - 1 else next_sector + s + 1
+                )
+            next_sector += num_secs
+
+    # Build 512-byte header
+    header = bytearray(sector_size)
+    header[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<H", header, 24, 0x003E)  # Minor version
+    struct.pack_into("<H", header, 26, 0x0003)  # Major version 3
+    struct.pack_into("<H", header, 28, 0xFFFE)  # Little-endian
+    struct.pack_into("<H", header, 30, 9)       # Sector shift (512)
+    struct.pack_into("<H", header, 32, 6)       # Mini sector shift (64)
+    struct.pack_into("<I", header, 44, 1)       # Num FAT sectors
+    struct.pack_into("<I", header, 48, 1)       # First dir sector
+    struct.pack_into("<I", header, 56, 0)       # Mini stream cutoff = 0 (all streams in main FAT)
+    struct.pack_into("<I", header, 60, 0xFFFFFFFE)  # No MiniFAT
+    struct.pack_into("<I", header, 68, 0xFFFFFFFE)  # No DIFAT
+    for i in range(109):
+        struct.pack_into("<I", header, 76 + i * 4, 0 if i == 0 else 0xFFFFFFFF)
+
+    fat_bytes = struct.pack("<128I", *fat)
+
+    dir_bytes = bytearray(sector_size)
+    for idx, ent in enumerate(entries[:4]):
+        off = idx * 128
+        name_u16 = ent["name"].encode("utf-16le") + b"\x00\x00"
+        dir_bytes[off : off + len(name_u16)] = name_u16
+        struct.pack_into("<H", dir_bytes, off + 64, len(name_u16))
+        dir_bytes[off + 66] = ent["type"]
+        dir_bytes[off + 67] = 1  # Black node
+        struct.pack_into(
+            "<III",
+            dir_bytes,
+            off + 68,
+            ent.get("left", 0xFFFFFFFF),
+            ent.get("right", 0xFFFFFFFF),
+            ent.get("child", 0xFFFFFFFF),
+        )
+        struct.pack_into("<I", dir_bytes, off + 116, ent.get("start_sector", 0xFFFFFFFE))
+        struct.pack_into("<Q", dir_bytes, off + 120, ent.get("size", 0))
+
+    return bytes(header) + fat_bytes + bytes(dir_bytes) + b"".join(data_sectors)
+
+
+def test_hwp5_ole2_cfb_and_prvtext_fallback() -> None:
+    import struct
+    import zlib
+
+    # 1. Valid HWP 5.0 with FileHeader (compressed=True) + BodyText/Section0
+    fh_payload = bytearray(256)
+    fh_payload[0:17] = b"HWP Document File"
+    struct.pack_into("<I", fh_payload, 36, 0x01)  # compressed flag
+
+    # HWPTAG_PARA_TEXT (tag_id=67) with inline 16-byte controls:
+    # "Alpha" + 0x0009 (tab, 16 bytes) + "Beta" + 0x0004 (field end, 16 bytes) + "Gamma"
+    tab_ctrl = struct.pack("<H7H", 0x0009, 0xBEEF, 0xCAFE, 0, 0, 0, 0, 0)
+    fld_ctrl = struct.pack("<H7H", 0x0004, 0xDEAD, 0xBEEF, 0, 0, 0, 0, 0)
+    para_payload = (
+        "Alpha".encode("utf-16le")
+        + tab_ctrl
+        + "Beta".encode("utf-16le")
+        + fld_ctrl
+        + "Gamma".encode("utf-16le")
+    )
+    rec_header = 67 | (0 << 10) | (len(para_payload) << 20)
+    raw_section = struct.pack("<I", rec_header) + para_payload
+    comp = zlib.compressobj(level=6, wbits=-15)
+    sec0_payload = comp.compress(raw_section) + comp.flush()
+
+    entries = [
+        {"name": "Root Entry", "type": 5, "child": 1},
+        {"name": "FileHeader", "type": 2, "right": 2},
+        {"name": "BodyText", "type": 1, "child": 3},
+        {"name": "Section0", "type": 2},
+    ]
+    hwp_bytes = _build_minimal_ole2(entries, {1: bytes(fh_payload), 3: sec0_payload})
+
+    with patch("docslim.parsers.hwp_parser._try_external_hwp_to_hwpx", return_value=None):
+        res = convert_bytes("doc.hwp", hwp_bytes, ConvertOptions())
+    assert res["status"] == "ok"
+    assert res["markdown"] == "Alpha\tBetaGamma"
+
+    # 2. PrvText fallback case (no BodyText/Section*)
+    prv_entries = [
+        {"name": "Root Entry", "type": 5, "child": 1},
+        {"name": "PrvText", "type": 2},
+    ]
+    prv_bytes = _build_minimal_ole2(
+        prv_entries, {1: "Preview fallback text".encode("utf-16le")}
+    )
+    with patch("docslim.parsers.hwp_parser._try_external_hwp_to_hwpx", return_value=None):
+        prv_res = convert_bytes("preview_only.hwp", prv_bytes, ConvertOptions())
+    assert prv_res["status"] == "warning"
+    assert "PrvText" in (prv_res["status_note"] or "")
+    assert "Preview fallback text" in prv_res["markdown"]
+
+
+def test_docx_fully_vmerged_row_preserves_alignment() -> None:
+    docx_doc = Document()
+    tbl = docx_doc.add_table(rows=3, cols=2)
+    tbl.cell(0, 0).text = "H1"
+    tbl.cell(0, 1).text = "H2"
+    tbl.cell(2, 0).text = "B1"
+    tbl.cell(2, 1).text = "B2"
+
+    # Set vMerge="restart" on row 0 and vMerge="continue" on ALL cells of row 1
+    for col in range(2):
+        tc0_pr = tbl.cell(0, col)._tc.get_or_add_tcPr()
+        vm0 = OxmlElement("w:vMerge")
+        vm0.set(qn("w:val"), "restart")
+        tc0_pr.append(vm0)
+
+        tc1_pr = tbl.cell(1, col)._tc.get_or_add_tcPr()
+        vm1 = OxmlElement("w:vMerge")
+        vm1.set(qn("w:val"), "continue")
+        tc1_pr.append(vm1)
+
+    buf = io.BytesIO()
+    docx_doc.save(buf)
+    res = convert_bytes("vmerge.docx", buf.getvalue(), ConvertOptions(table_format="tsv", remove_empty_rows=False))
+    assert res["status"] == "ok"
+    assert res["markdown"] == "```tsv\nH1\tH2\n\t\nB1\tB2\n```"
