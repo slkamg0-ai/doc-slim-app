@@ -1,0 +1,546 @@
+import {
+  buildAiBundleMarkdown,
+  buildZipArchive,
+  isExportableItem,
+  runBatchConversion,
+  summarizeBatch,
+  toMarkdownArchivePath,
+  type BatchInputItem,
+  type BatchItem,
+} from './core/batch';
+import {
+  DEFAULT_CONVERT_OPTIONS,
+  type ConvertOptions,
+  type TableFormat,
+} from './core/ir';
+import {
+  LocalEngineClient,
+  parseTokenFromHash,
+} from './core/localClient';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const localClient = new LocalEngineClient();
+let localConnected = false;
+let batchItems: BatchItem[] = [];
+let selectedItemId: string | null = null;
+let previewMode: 'selected' | 'bundle' = 'selected';
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+
+// DOM Elements
+const installBtn = document.getElementById('install-pwa-btn') as HTMLButtonElement;
+const pwaModal = document.getElementById('pwa-modal') as HTMLDialogElement;
+const closePwaModalBtn = document.getElementById('close-pwa-modal') as HTMLButtonElement;
+
+const localStatusBtn = document.getElementById('local-status-btn') as HTMLButtonElement;
+const localStatusText = document.getElementById('local-status-text') as HTMLSpanElement;
+const localModal = document.getElementById('local-modal') as HTMLDialogElement;
+const closeLocalModalBtn = document.getElementById('close-local-modal') as HTMLButtonElement;
+const localTokenInput = document.getElementById('local-token-input') as HTMLInputElement;
+const retryHealthBtn = document.getElementById('retry-health-btn') as HTMLButtonElement;
+const localModalStatus = document.getElementById('local-modal-status') as HTMLParagraphElement;
+
+const dropzone = document.getElementById('dropzone') as HTMLDivElement;
+const fileInput = document.getElementById('file-input') as HTMLInputElement;
+const folderInput = document.getElementById('folder-input') as HTMLInputElement;
+const pickFilesBtn = document.getElementById('pick-files-btn') as HTMLButtonElement;
+const pickFolderBtn = document.getElementById('pick-folder-btn') as HTMLButtonElement;
+const pickLocalFolderBtn = document.getElementById('pick-local-folder-btn') as HTMLButtonElement;
+
+const optTableFormat = document.getElementById('opt-table-format') as HTMLSelectElement;
+const optCleanPdf = document.getElementById('opt-clean-pdf') as HTMLInputElement;
+const optRemoveEmpty = document.getElementById('opt-remove-empty') as HTMLInputElement;
+const optIncludeMeta = document.getElementById('opt-include-meta') as HTMLInputElement;
+const optHiddenSheets = document.getElementById('opt-hidden-sheets') as HTMLInputElement;
+const optSpeakerNotes = document.getElementById('opt-speaker-notes') as HTMLInputElement;
+
+const statCounts = document.getElementById('stat-counts') as HTMLElement;
+const statTokens = document.getElementById('stat-tokens') as HTMLElement;
+const copyBundleBtn = document.getElementById('copy-bundle-btn') as HTMLButtonElement;
+const downloadBundleBtn = document.getElementById('download-bundle-btn') as HTMLButtonElement;
+const downloadZipBtn = document.getElementById('download-zip-btn') as HTMLButtonElement;
+const saveLocalBtn = document.getElementById('save-local-btn') as HTMLButtonElement;
+const clearQueueBtn = document.getElementById('clear-queue-btn') as HTMLButtonElement;
+
+const queueBadge = document.getElementById('queue-badge') as HTMLSpanElement;
+const queueList = document.getElementById('queue-list') as HTMLUListElement;
+const tabSelected = document.getElementById('tab-selected') as HTMLButtonElement;
+const tabBundle = document.getElementById('tab-bundle') as HTMLButtonElement;
+const copyPreviewBtn = document.getElementById('copy-preview-btn') as HTMLButtonElement;
+const downloadPreviewBtn = document.getElementById('download-preview-btn') as HTMLButtonElement;
+const previewMeta = document.getElementById('preview-meta') as HTMLDivElement;
+const previewCode = document.getElementById('preview-code') as HTMLPreElement;
+const toastEl = document.getElementById('toast') as HTMLDivElement;
+
+let toastTimer: number | undefined;
+function showToast(message: string): void {
+  toastEl.textContent = message;
+  toastEl.classList.remove('hidden');
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.add('hidden');
+  }, 2400);
+}
+
+function getCurrentOptions(): ConvertOptions {
+  return {
+    ...DEFAULT_CONVERT_OPTIONS,
+    tableFormat: optTableFormat.value as TableFormat,
+    cleanPdfNoise: optCleanPdf.checked,
+    removeEmptyRows: optRemoveEmpty.checked,
+    includeMeta: optIncludeMeta.checked,
+    includeHiddenSheets: optHiddenSheets.checked,
+    includeSpeakerNotes: optSpeakerNotes.checked,
+  };
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function updateLocalEngineUi(connected: boolean): void {
+  localConnected = connected;
+  localStatusBtn.classList.toggle('status-online', connected);
+  localStatusBtn.classList.toggle('status-offline', !connected);
+  localStatusText.textContent = connected ? '로컬 엔진 연결됨' : '브라우저 전용 모드';
+  pickLocalFolderBtn.classList.toggle('hidden', !connected);
+  saveLocalBtn.classList.toggle('hidden', !connected);
+  localModalStatus.textContent = connected
+    ? '로컬 엔진(127.0.0.1:8765)이 연결되었습니다. 대용량·OCR·HWP v5가 로컬로 자동 라우팅됩니다.'
+    : '로컬 엔진이 감지되지 않았습니다. 브라우저 전용 모드로 동작하며, doc-slim serve 실행 후 재확인할 수 있습니다.';
+}
+
+async function refreshLocalHealth(): Promise<void> {
+  const ok = await localClient.checkHealth(1000);
+  updateLocalEngineUi(ok);
+}
+
+function renderStatsAndActions(): void {
+  const summary = summarizeBatch(batchItems);
+  const hasItems = batchItems.length > 0;
+  const hasExportable = batchItems.some(isExportableItem);
+
+  statCounts.textContent = `${summary.total} 파일 (성공 ${summary.ok} · 경고 ${summary.warning} · 오류 ${summary.error})`;
+  statTokens.textContent = `${summary.beforeTokens.toLocaleString()} → ${summary.afterTokens.toLocaleString()} (-${summary.reductionPct}%)`;
+  queueBadge.textContent = `${summary.total}건`;
+
+  copyBundleBtn.disabled = !hasExportable;
+  downloadBundleBtn.disabled = !hasExportable;
+  downloadZipBtn.disabled = !hasExportable;
+  saveLocalBtn.disabled = !hasExportable || !localConnected;
+  clearQueueBtn.disabled = !hasItems;
+}
+
+function renderQueue(): void {
+  queueList.textContent = '';
+  if (batchItems.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'empty-state';
+    empty.textContent = '변환할 문서를 추가하면 여기에 결과가 표시됩니다.';
+    queueList.appendChild(empty);
+    return;
+  }
+
+  for (const item of batchItems) {
+    const li = document.createElement('li');
+    li.className = `queue-item${item.id === selectedItemId ? ' selected' : ''}${item.status === 'error' ? ' is-error' : ''}`;
+    li.addEventListener('click', () => {
+      selectedItemId = item.id;
+      previewMode = 'selected';
+      renderQueue();
+      renderPreview();
+    });
+
+    const top = document.createElement('div');
+    top.className = 'queue-item-top';
+
+    const pathSpan = document.createElement('span');
+    pathSpan.className = 'queue-path';
+    pathSpan.textContent = item.relativePath;
+
+    const badge = document.createElement('span');
+    badge.className = `badge badge-${item.status}`;
+    badge.textContent =
+      item.status === 'ok'
+        ? '완료'
+        : item.status === 'warning'
+          ? '경고'
+          : item.status === 'error'
+            ? '오류'
+            : item.status === 'converting'
+              ? '변환 중'
+              : '대기';
+
+    top.append(pathSpan, badge);
+    li.appendChild(top);
+
+    const sub = document.createElement('div');
+    sub.className = 'queue-item-sub';
+    const engineLabel = item.engine === 'local' ? '로컬 엔진' : '브라우저';
+    const tokenText =
+      item.status === 'ok' || item.status === 'warning'
+        ? `${item.beforeTokens.toLocaleString()} → ${item.afterTokens.toLocaleString()} (-${item.reductionPct}%)`
+        : '-';
+    const leftSub = document.createElement('span');
+    leftSub.textContent = engineLabel;
+    const rightSub = document.createElement('span');
+    rightSub.textContent = tokenText;
+    sub.append(leftSub, rightSub);
+    li.appendChild(sub);
+
+    if (item.statusNote) {
+      const note = document.createElement('div');
+      note.className = 'queue-note';
+      note.textContent = item.statusNote;
+      li.appendChild(note);
+    }
+
+    queueList.appendChild(li);
+  }
+}
+
+function renderPreview(): void {
+  tabSelected.classList.toggle('active', previewMode === 'selected');
+  tabBundle.classList.toggle('active', previewMode === 'bundle');
+
+  if (previewMode === 'bundle') {
+    const bundle = buildAiBundleMarkdown(batchItems);
+    if (!bundle) {
+      previewMeta.textContent = '내보낼 수 있는 변환 결과가 없습니다.';
+      previewCode.textContent = '';
+      copyPreviewBtn.disabled = true;
+      downloadPreviewBtn.disabled = true;
+      return;
+    }
+    const exportCount = batchItems.filter(isExportableItem).length;
+    previewMeta.textContent = `AI 번들 전체 (${exportCount}개 파일 통합)`;
+    previewCode.textContent = bundle;
+    copyPreviewBtn.disabled = false;
+    downloadPreviewBtn.disabled = false;
+    return;
+  }
+
+  const selected = batchItems.find((i) => i.id === selectedItemId) ?? batchItems[0];
+  if (!selected) {
+    previewMeta.textContent = '파일을 선택해 변환된 Markdown을 확인하세요.';
+    previewCode.textContent = '';
+    copyPreviewBtn.disabled = true;
+    downloadPreviewBtn.disabled = true;
+    return;
+  }
+
+  selectedItemId = selected.id;
+  previewMeta.textContent = `${selected.relativePath} · ${selected.beforeTokens.toLocaleString()} → ${selected.afterTokens.toLocaleString()} 토큰 (-${selected.reductionPct}%)`;
+  previewCode.textContent =
+    selected.markdown || selected.statusNote || '(변환된 텍스트가 없습니다)';
+  const canExport = selected.markdown.trim().length > 0;
+  copyPreviewBtn.disabled = !canExport;
+  downloadPreviewBtn.disabled = !canExport;
+}
+
+function renderAll(): void {
+  renderStatsAndActions();
+  renderQueue();
+  renderPreview();
+}
+
+async function processInputs(inputs: BatchInputItem[]): Promise<void> {
+  if (inputs.length === 0) return;
+
+  const opts = getCurrentOptions();
+  const { items } = await runBatchConversion(inputs, opts, {
+    localClient,
+    localConnected,
+    onProgress: (liveItems) => {
+      batchItems = [...liveItems];
+      if (!selectedItemId && batchItems.length > 0) {
+        selectedItemId = batchItems[0].id;
+      }
+      renderAll();
+    },
+  });
+
+  batchItems = items;
+  if (!selectedItemId && batchItems.length > 0) {
+    selectedItemId = batchItems[0].id;
+  }
+  renderAll();
+  showToast(`${items.length}개 파일 처리 완료`);
+}
+
+async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<BatchInputItem[]> {
+  const results: BatchInputItem[] = [];
+  const items = Array.from(dataTransfer.items ?? []);
+
+  const readEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+    if (entry.isFile) {
+      const fileEntry = entry as FileSystemFileEntry;
+      const file = await new Promise<File>((resolve, reject) => {
+        fileEntry.file(resolve, reject);
+      });
+      const rel = prefix ? `${prefix}/${file.name}` : file.name;
+      results.push({ file, relativePath: rel });
+    } else if (entry.isDirectory) {
+      const dirEntry = entry as FileSystemDirectoryEntry;
+      const reader = dirEntry.createReader();
+      const entries: FileSystemEntry[] = [];
+      while (true) {
+        const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
+          reader.readEntries(resolve, reject);
+        });
+        if (batch.length === 0) break;
+        entries.push(...batch);
+      }
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      for (const child of entries) {
+        await readEntry(child, nextPrefix);
+      }
+    }
+  };
+
+  if (items.some((i) => typeof i.webkitGetAsEntry === 'function')) {
+    for (const item of items) {
+      const entry = item.webkitGetAsEntry?.();
+      if (entry) {
+        await readEntry(entry, '');
+      }
+    }
+    return results;
+  }
+
+  for (const file of Array.from(dataTransfer.files ?? [])) {
+    results.push({
+      file,
+      relativePath: file.webkitRelativePath || file.name,
+    });
+  }
+  return results;
+}
+
+// Event Listeners
+pickFilesBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  fileInput.click();
+});
+
+pickFolderBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  folderInput.click();
+});
+
+dropzone.addEventListener('click', () => {
+  fileInput.click();
+});
+
+dropzone.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    fileInput.click();
+  }
+});
+
+dropzone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropzone.classList.add('drag-active');
+});
+
+dropzone.addEventListener('dragleave', () => {
+  dropzone.classList.remove('drag-active');
+});
+
+dropzone.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('drag-active');
+  if (!e.dataTransfer) return;
+  const inputs = await collectDroppedFiles(e.dataTransfer);
+  await processInputs(inputs);
+});
+
+fileInput.addEventListener('change', async () => {
+  const files = Array.from(fileInput.files ?? []);
+  fileInput.value = '';
+  await processInputs(files.map((file) => ({ file, relativePath: file.name })));
+});
+
+folderInput.addEventListener('change', async () => {
+  const files = Array.from(folderInput.files ?? []);
+  folderInput.value = '';
+  await processInputs(
+    files.map((file) => ({
+      file,
+      relativePath: file.webkitRelativePath || file.name,
+    })),
+  );
+});
+
+pickLocalFolderBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  try {
+    const dir = await localClient.pickFolder();
+    if (!dir) return;
+    const results = await localClient.convertLocalFolder(dir, getCurrentOptions());
+    batchItems = results.map((r, idx) => ({
+      id: `local-${Date.now()}-${idx}`,
+      filename: r.filename,
+      relativePath: r.relativePath,
+      sizeBytes: 0,
+      ext: '',
+      status: r.status,
+      statusNote: r.statusNote,
+      engine: 'local',
+      markdown: r.markdown,
+      beforeTokens: r.beforeTokens,
+      afterTokens: r.afterTokens,
+      reductionPct: r.reductionPct,
+      recommendLocal: r.recommendLocal,
+    }));
+    selectedItemId = batchItems[0]?.id ?? null;
+    renderAll();
+    showToast(`로컬 폴더 ${batchItems.length}건 변환 완료`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '로컬 폴더 변환 실패');
+  }
+});
+
+copyBundleBtn.addEventListener('click', async () => {
+  const bundle = buildAiBundleMarkdown(batchItems);
+  if (!bundle) return;
+  await navigator.clipboard.writeText(bundle);
+  showToast('AI 번들을 클립보드에 복사했습니다.');
+});
+
+downloadBundleBtn.addEventListener('click', () => {
+  const bundle = buildAiBundleMarkdown(batchItems);
+  if (!bundle) return;
+  downloadBlob(new Blob([bundle], { type: 'text/markdown;charset=utf-8' }), '_AI_BUNDLE.md');
+});
+
+downloadZipBtn.addEventListener('click', async () => {
+  try {
+    downloadZipBtn.disabled = true;
+    const blob = await buildZipArchive(batchItems);
+    downloadBlob(blob, 'doc-slim-bundle.zip');
+    showToast('ZIP 아카이브를 다운로드했습니다.');
+  } finally {
+    renderStatsAndActions();
+  }
+});
+
+saveLocalBtn.addEventListener('click', async () => {
+  const exportable = batchItems.filter(isExportableItem);
+  if (exportable.length === 0) return;
+  try {
+    const dir = await localClient.pickFolder();
+    if (!dir) return;
+    const res = await localClient.saveLocal(
+      dir,
+      'per-file',
+      exportable.map((i) => ({ relativePath: i.relativePath, markdown: i.markdown })),
+    );
+    showToast(`로컬 폴더에 ${res.savedPaths.length}개 파일 저장 완료`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '로컬 저장 실패');
+  }
+});
+
+clearQueueBtn.addEventListener('click', () => {
+  batchItems = [];
+  selectedItemId = null;
+  renderAll();
+});
+
+tabSelected.addEventListener('click', () => {
+  previewMode = 'selected';
+  renderPreview();
+});
+
+tabBundle.addEventListener('click', () => {
+  previewMode = 'bundle';
+  renderPreview();
+});
+
+copyPreviewBtn.addEventListener('click', async () => {
+  const text = previewCode.textContent ?? '';
+  if (!text) return;
+  await navigator.clipboard.writeText(text);
+  showToast('미리보기 내용을 복사했습니다.');
+});
+
+downloadPreviewBtn.addEventListener('click', () => {
+  const text = previewCode.textContent ?? '';
+  if (!text) return;
+  const filename =
+    previewMode === 'bundle'
+      ? '_AI_BUNDLE.md'
+      : toMarkdownArchivePath(
+          batchItems.find((i) => i.id === selectedItemId)?.filename ?? 'output.md',
+        ).split('/').pop() ?? 'output.md';
+  downloadBlob(new Blob([text], { type: 'text/markdown;charset=utf-8' }), filename);
+});
+
+// PWA Install handling
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e as BeforeInstallPromptEvent;
+});
+
+installBtn.addEventListener('click', async () => {
+  if (deferredInstallPrompt) {
+    await deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice.catch(() => undefined);
+    deferredInstallPrompt = null;
+    return;
+  }
+  pwaModal.showModal();
+});
+
+closePwaModalBtn.addEventListener('click', () => pwaModal.close());
+pwaModal.addEventListener('click', (e) => {
+  if (e.target === pwaModal) pwaModal.close();
+});
+
+// Local Engine modal
+localStatusBtn.addEventListener('click', () => {
+  localTokenInput.value = localClient.getToken();
+  localModal.showModal();
+});
+
+closeLocalModalBtn.addEventListener('click', () => localModal.close());
+localModal.addEventListener('click', (e) => {
+  if (e.target === localModal) localModal.close();
+});
+
+retryHealthBtn.addEventListener('click', async () => {
+  localClient.setToken(localTokenInput.value);
+  await refreshLocalHealth();
+  showToast(localConnected ? '로컬 엔진 연결됨' : '로컬 엔진 미감지 (브라우저 모드 유지)');
+});
+
+// Initialization
+function init(): void {
+  const token = parseTokenFromHash();
+  if (token) {
+    localClient.setToken(token);
+  }
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => undefined);
+  }
+
+  void refreshLocalHealth();
+  renderAll();
+}
+
+init();

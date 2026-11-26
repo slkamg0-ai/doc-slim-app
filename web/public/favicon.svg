@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0e7490"/>
+    </linearGradient>
+    <linearGradient id="doc" x1="120" y1="76" x2="392" y2="436" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="180" y1="220" x2="350" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="96" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="4"/>
+
+  <!-- Document body -->
+  <path d="M132 88C132 74.7452 142.745 64 156 64H296L388 156V424C388 437.255 377.255 448 364 448H156C142.745 448 132 437.255 132 424V88Z" fill="url(#doc)"/>
+  <!-- Folded corner -->
+  <path d="M296 64L388 156H316C304.954 156 296 147.046 296 136V64Z" fill="#94a3b8"/>
+
+  <!-- Top slimmed lines -->
+  <rect x="172" y="132" width="96" height="18" rx="9" fill="#0f172a" fill-opacity="0.75"/>
+  <rect x="172" y="170" width="172" height="14" rx="7" fill="#64748b" fill-opacity="0.55"/>
+
+  <!-- Compression / Markdown badge -->
+  <rect x="166" y="220" width="188" height="168" rx="28" fill="url(#accent)"/>
+  <!-- Crisp MD / Slim arrows -->
+  <path d="M206 322V270L230 300L254 270V322" stroke="#ffffff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M298 262V326M298 326L276 304M298 326L320 304" stroke="#ffffff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

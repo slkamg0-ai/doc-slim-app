@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0e7490" />
+    <meta
+      name="description"
+      content="PDF, HWP, Office, 텍스트 문서를 AI 컨텍스트에 최적화된 경량 Markdown으로 변환합니다."
+    />
+    <title>Doc-Slim — AI 문서 슬리밍 & 토큰 다이어트</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <img src="./favicon.svg" alt="Doc-Slim" class="brand-icon" width="36" height="36" />
+          <div>
+            <h1 class="brand-title">Doc-Slim</h1>
+            <p class="brand-sub">AI 컨텍스트용 문서 슬리밍 &amp; 토큰 다이어트</p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button
+            id="local-status-btn"
+            type="button"
+            class="status-pill status-offline"
+            title="로컬 엔진 연결 상태 확인 및 토큰 설정"
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="local-status-text">브라우저 전용 모드</span>
+          </button>
+
+          <button id="install-pwa-btn" type="button" class="btn btn-install">
+            📲 바로가기 설치
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="drop-panel" aria-label="문서 업로드">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="파일 또는 폴더를 끌어다 놓으세요">
+            <div class="dropzone-inner">
+              <div class="drop-badge">PDF · HWP/HWPX · DOCX · XLSX · PPTX · TXT · CSV · JSON · EPUB</div>
+              <p class="drop-title">파일이나 폴더를 여기에 끌어다 놓으세요</p>
+              <p class="drop-desc">
+                브라우저에서 즉시 변환되며, 로컬 엔진 연결 시 대용량·스캔 OCR·HWP v5까지 자동 라우팅됩니다.
+              </p>
+              <div class="drop-buttons">
+                <button id="pick-files-btn" type="button" class="btn btn-primary">파일 선택</button>
+                <button id="pick-folder-btn" type="button" class="btn btn-secondary">폴더 선택</button>
+                <button id="pick-local-folder-btn" type="button" class="btn btn-ghost hidden">
+                  로컬 폴더 직접 변환
+                </button>
+              </div>
+            </div>
+            <input id="file-input" type="file" multiple class="sr-only" />
+            <input id="folder-input" type="file" webkitdirectory directory multiple class="sr-only" />
+          </div>
+
+          <div class="options-bar" aria-label="변환 옵션">
+            <label class="opt-select">
+              <span>표 형식</span>
+              <select id="opt-table-format">
+                <option value="tsv" selected>TSV (최소 토큰)</option>
+                <option value="markdown">Markdown 표</option>
+                <option value="toon">TOON</option>
+              </select>
+            </label>
+            <label class="opt-check">
+              <input id="opt-clean-pdf" type="checkbox" checked />
+              <span>PDF 머리글/꼬리글 정리</span>
+            </label>
+            <label class="opt-check">
+              <input id="opt-remove-empty" type="checkbox" checked />
+              <span>빈 행 제거</span>
+            </label>
+            <label class="opt-check">
+              <input id="opt-include-meta" type="checkbox" />
+              <span>메타데이터</span>
+            </label>
+            <label class="opt-check">
+              <input id="opt-hidden-sheets" type="checkbox" />
+              <span>숨김 시트</span>
+            </label>
+            <label class="opt-check">
+              <input id="opt-speaker-notes" type="checkbox" checked />
+              <span>발표자 노트</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="summary-bar" aria-label="변환 요약 및 내보내기">
+          <div class="stats-group">
+            <div class="stat-card">
+              <span class="stat-label">처리 현황</span>
+              <strong id="stat-counts" class="stat-value">0 파일</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">토큰 절감</span>
+              <strong id="stat-tokens" class="stat-value">0 → 0 (0%)</strong>
+            </div>
+          </div>
+
+          <div class="export-group">
+            <button id="copy-bundle-btn" type="button" class="btn btn-primary" disabled>
+              AI 번들 복사
+            </button>
+            <button id="download-bundle-btn" type="button" class="btn btn-secondary" disabled>
+              번들 .md 저장
+            </button>
+            <button id="download-zip-btn" type="button" class="btn btn-secondary" disabled>
+              ZIP 다운로드
+            </button>
+            <button id="save-local-btn" type="button" class="btn btn-ghost hidden" disabled>
+              로컬 폴더 저장
+            </button>
+            <button id="clear-queue-btn" type="button" class="btn btn-ghost" disabled>
+              초기화
+            </button>
+          </div>
+        </section>
+
+        <section class="split-view" aria-label="변환 목록 및 미리보기">
+          <div class="queue-pane">
+            <div class="pane-header">
+              <h2>파일 대기열</h2>
+              <span id="queue-badge" class="pane-meta">0건</span>
+            </div>
+            <ul id="queue-list" class="queue-list">
+              <li class="empty-state">변환할 문서를 추가하면 여기에 결과가 표시됩니다.</li>
+            </ul>
+          </div>
+
+          <div class="preview-pane">
+            <div class="pane-header">
+              <div class="preview-tabs">
+                <button id="tab-selected" type="button" class="tab-btn active">선택 파일</button>
+                <button id="tab-bundle" type="button" class="tab-btn">AI 번들 전체</button>
+              </div>
+              <div class="preview-actions">
+                <button id="copy-preview-btn" type="button" class="btn btn-sm btn-secondary" disabled>
+                  복사
+                </button>
+                <button id="download-preview-btn" type="button" class="btn btn-sm btn-ghost" disabled>
+                  .md 저장
+                </button>
+              </div>
+            </div>
+            <div id="preview-meta" class="preview-meta">파일을 선택해 변환된 Markdown을 확인하세요.</div>
+            <pre id="preview-code" class="preview-code"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="pwa-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>📲 Doc-Slim 바로가기 설치</h3>
+          <button id="close-pwa-modal" type="button" class="btn-icon" aria-label="닫기">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>홈 화면이나 바탕화면에 추가하면 앱처럼 빠르게 실행하고 오프라인에서도 사용할 수 있습니다.</p>
+          <ul class="guide-list">
+            <li><strong>PC (Chrome / Edge):</strong> 주소창 오른쪽의 <em>설치(⊕)</em> 아이콘을 클릭하거나 메뉴 → <em>앱 설치</em>를 선택하세요.</li>
+            <li><strong>Android (Chrome):</strong> 브라우저 메뉴(⋮) → <em>홈 화면에 추가</em> 또는 <em>앱 설치</em>를 누르세요.</li>
+            <li><strong>iOS (Safari):</strong> 하단 공유 버튼(⎋) → <em>홈 화면에 추가</em>를 선택하세요.</li>
+          </ul>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="local-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>로컬 엔진 연결 (127.0.0.1:8765)</h3>
+          <button id="close-local-modal" type="button" class="btn-icon" aria-label="닫기">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="local-modal-status" class="modal-note">
+            로컬 엔진(<code>doc-slim serve</code>)이 실행 중이면 대용량 파일, 한국어 스캔 OCR, HWP v5 표 변환이 자동으로 활성화됩니다.
+          </p>
+          <label class="field">
+            <span>인증 토큰 (X-DocSlim-Token)</span>
+            <input id="local-token-input" type="password" placeholder="토큰 입력 (#token=... 자동 인식)" />
+          </label>
+          <div class="modal-actions">
+            <button id="retry-health-btn" type="button" class="btn btn-primary">연결 재확인</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
