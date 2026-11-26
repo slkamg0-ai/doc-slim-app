@@ -263,13 +263,44 @@ export function toMarkdownArchivePath(relativePath: string): string {
     : `${normalized}.md`;
 }
 
+function deduplicateArchivePath(
+  targetPath: string,
+  usedPaths: Set<string>,
+): string {
+  if (!usedPaths.has(targetPath.toLowerCase())) {
+    usedPaths.add(targetPath.toLowerCase());
+    return targetPath;
+  }
+
+  const slashIdx = targetPath.lastIndexOf('/');
+  const dir = slashIdx >= 0 ? targetPath.slice(0, slashIdx + 1) : '';
+  const filename = slashIdx >= 0 ? targetPath.slice(slashIdx + 1) : targetPath;
+  const dotIdx = filename.lastIndexOf('.');
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+
+  let idx = 2;
+  while (true) {
+    const candidate = `${dir}${stem}_${idx}${ext}`;
+    if (!usedPaths.has(candidate.toLowerCase())) {
+      usedPaths.add(candidate.toLowerCase());
+      return candidate;
+    }
+    idx += 1;
+  }
+}
+
 export async function buildZipArchive(items: BatchItem[]): Promise<Blob> {
   const exportable = items.filter(isExportableItem);
   const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
+  const usedPaths = new Set<string>();
 
   for (const item of exportable) {
-    const targetPath = toMarkdownArchivePath(item.relativePath);
+    const targetPath = deduplicateArchivePath(
+      toMarkdownArchivePath(item.relativePath),
+      usedPaths,
+    );
     zip.file(targetPath, item.markdown);
   }
 

@@ -65,6 +65,16 @@ export interface LocalSaveItem {
   markdown: string;
 }
 
+export class LocalEngineError extends Error {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'LocalEngineError';
+    this.status = status;
+  }
+}
+
 export class LocalEngineClient {
   private readonly baseUrl: string;
   private token: string;
@@ -124,7 +134,10 @@ export class LocalEngineClient {
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(text || `Local upload failed (${res.status})`);
+      throw new LocalEngineError(
+        text || `Local upload failed (${res.status})`,
+        res.status,
+      );
     }
 
     return (await res.json()) as ConvertResult;
@@ -142,7 +155,10 @@ export class LocalEngineClient {
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(text || `Local folder conversion failed (${res.status})`);
+      throw new LocalEngineError(
+        text || `Local folder conversion failed (${res.status})`,
+        res.status,
+      );
     }
 
     const data = (await res.json()) as
@@ -164,7 +180,10 @@ export class LocalEngineClient {
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(text || `Local save failed (${res.status})`);
+      throw new LocalEngineError(
+        text || `Local save failed (${res.status})`,
+        res.status,
+      );
     }
 
     return (await res.json()) as { savedPaths: string[] };
@@ -177,7 +196,11 @@ export class LocalEngineClient {
     });
 
     if (!res.ok) {
-      return null;
+      const text = await res.text().catch(() => '');
+      throw new LocalEngineError(
+        text || `Folder picker failed (${res.status})`,
+        res.status,
+      );
     }
 
     const data = (await res.json()) as { path?: string | null };

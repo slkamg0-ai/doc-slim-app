@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from .converter import convert_bytes, convert_file_path, is_ignored_relpath
+from .converter import IGNORED_DIR_NAMES, convert_bytes, convert_file_path, is_ignored_relpath
 from .ir import ConvertOptions, DEFAULT_CONVERT_OPTIONS
 from .ocr import is_winrt_ocr_available
 
@@ -140,14 +141,138 @@ def _require_token(
 
 
 def _safe_markdown_relpath(rel_path: str) -> Path:
+    if "\x00" in rel_path:
+        raise HTTPException(status_code=400, detail=f"Invalid relativePath: {rel_path}")
     normalized = rel_path.replace("\\", "/").strip("/")
     parts = [p for p in normalized.split("/") if p and p != "."]
-    if not parts or any(p == ".." for p in parts):
+    if not parts or any(p == ".." or ":" in p or "\x00" in p for p in parts):
         raise HTTPException(status_code=400, detail=f"Invalid relativePath: {rel_path}")
     candidate = Path(*parts)
+    if candidate.is_absolute() or candidate.drive:
+        raise HTTPException(status_code=400, detail=f"Invalid relativePath: {rel_path}")
     if candidate.suffix:
         return candidate.with_suffix(".md")
     return Path(f"{candidate.as_posix()}.md")
+
+
+def _dedup_markdown_path(rel_md: Path, used_targets: set[str]) -> Path:
+    """Return a unique relative .md path, appending _2, _3, ... before .md on collision."""
+    posix = rel_md.as_posix()
+    if posix.lower() not in used_targets:
+        used_targets.add(posix.lower())
+        return rel_md
+
+    parent = rel_md.parent
+    stem = rel_md.stem
+    suffix = rel_md.suffix or ".md"
+    idx = 2
+    while True:
+        candidate_name = f"{stem}_{idx}{suffix}"
+        candidate = (parent / candidate_name) if str(parent) != "." else Path(candidate_name)
+        cand_posix = candidate.as_posix()
+        if cand_posix.lower() not in used_targets:
+            used_targets.add(cand_posix.lower())
+            return candidate
+        idx += 1
+
+
+async def _read_json_dict(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return payload
+
+
+def _convert_folder_sync(folder: Path, opts: ConvertOptions) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    folder_resolved = folder.resolve()
+
+    for dirpath, dirnames, filenames in os.walk(folder_resolved, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORED_DIR_NAMES:
+                continue
+            cand_dir = dir_p / d
+            if cand_dir.is_symlink():
+                continue
+            try:
+                resolved_dir = cand_dir.resolve()
+            except OSError:
+                continue
+            if folder_resolved not in resolved_dir.parents and resolved_dir != folder_resolved:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            file_path = dir_p / fname
+            if file_path.is_symlink():
+                continue
+            try:
+                resolved_file = file_path.resolve()
+            except OSError:
+                continue
+            if folder_resolved not in resolved_file.parents or not resolved_file.is_file():
+                continue
+            rel_path = resolved_file.relative_to(folder_resolved).as_posix()
+            if is_ignored_relpath(rel_path):
+                continue
+            res = convert_file_path(resolved_file, rel_path, opts)
+            converted.append(_to_client_result(res))
+
+    return converted
+
+
+def _save_local_sync(base_dir: Path, mode: str, items: list[dict[str, Any]]) -> list[str]:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths: list[str] = []
+
+    if mode == "bundle":
+        bundle_path = base_dir / "_AI_BUNDLE.md"
+        parts: list[str] = []
+        for item in items:
+            rel = str(item.get("relativePath") or "document")
+            md = str(item.get("markdown") or "")
+            parts.append(f"## {rel}\n\n{md}".rstrip())
+        bundle_path.write_text("\n\n---\n\n".join(parts) + ("\n" if parts else ""), encoding="utf-8")
+        saved_paths.append(str(bundle_path))
+    elif mode == "zip":
+        zip_path = base_dir / "doc-slim-bundle.zip"
+        used_targets: set[str] = set()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in items:
+                rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
+                unique_md = _dedup_markdown_path(rel_md, used_targets)
+                zf.writestr(unique_md.as_posix(), str(item.get("markdown") or ""))
+        saved_paths.append(str(zip_path))
+    elif mode == "flat":
+        used_targets = set()
+        for item in items:
+            rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
+            unique_md = _dedup_markdown_path(Path(rel_md.name), used_targets)
+            target = (base_dir / unique_md).resolve()
+            if base_dir not in target.parents:
+                raise HTTPException(status_code=400, detail="Unsafe output path")
+            target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
+            saved_paths.append(str(target))
+    else:
+        # "tree" / "per-file"
+        used_targets = set()
+        for item in items:
+            rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
+            unique_md = _dedup_markdown_path(rel_md, used_targets)
+            target = (base_dir / unique_md).resolve()
+            if base_dir not in target.parents and target != base_dir:
+                raise HTTPException(status_code=400, detail="Unsafe output path")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
+            saved_paths.append(str(target))
+
+    return saved_paths
 
 
 def _pick_folder_native() -> str | None:
@@ -212,14 +337,17 @@ def create_app(
         raw_opts: dict[str, Any] | None = None
         if options:
             try:
-                raw_opts = json.loads(options)
-            except json.JSONDecodeError as exc:
+                parsed_opts = json.loads(options)
+            except (json.JSONDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid options JSON: {exc}") from exc
+            if not isinstance(parsed_opts, dict):
+                raise HTTPException(status_code=400, detail="options must be a JSON object")
+            raw_opts = parsed_opts
 
         opts = _parse_convert_options(raw_opts)
         filename = file.filename or "document.txt"
         data = await file.read()
-        result = convert_bytes(filename, data, opts, rel_path=relativePath or filename)
+        result = await asyncio.to_thread(convert_bytes, filename, data, opts, rel_path=relativePath or filename)
         return _to_client_result(result)
 
     app.post("/api/convert/upload")(_handle_convert_upload)
@@ -229,7 +357,7 @@ def create_app(
         request: Request,
         _: None = Depends(_require_token),
     ) -> dict[str, Any]:
-        payload = await request.json()
+        payload = await _read_json_dict(request)
         folder_raw = payload.get("path") or payload.get("folderPath")
         if not folder_raw or not isinstance(folder_raw, str):
             raise HTTPException(status_code=400, detail="Missing folder path")
@@ -238,17 +366,12 @@ def create_app(
         if not folder.is_dir():
             raise HTTPException(status_code=400, detail=f"Folder not found: {folder}")
 
-        opts = _parse_convert_options(payload.get("options"))
-        converted: list[dict[str, Any]] = []
+        raw_opts = payload.get("options")
+        if raw_opts is not None and not isinstance(raw_opts, dict):
+            raise HTTPException(status_code=400, detail="options must be a JSON object")
 
-        for file_path in sorted(folder.rglob("*")):
-            if not file_path.is_file():
-                continue
-            rel_path = file_path.relative_to(folder).as_posix()
-            if is_ignored_relpath(rel_path):
-                continue
-            res = convert_file_path(file_path, rel_path, opts)
-            converted.append(_to_client_result(res))
+        opts = _parse_convert_options(raw_opts)
+        converted = await asyncio.to_thread(_convert_folder_sync, folder, opts)
 
         return {
             "folderPath": str(folder),
@@ -263,59 +386,24 @@ def create_app(
         request: Request,
         _: None = Depends(_require_token),
     ) -> dict[str, Any]:
-        payload = await request.json()
+        payload = await _read_json_dict(request)
         dir_raw = payload.get("dir") or payload.get("outputDir")
         if not dir_raw or not isinstance(dir_raw, str):
             raise HTTPException(status_code=400, detail="Missing output directory")
 
-        mode = str(payload.get("mode") or "tree").lower()
-        items = payload.get("items") or []
-        if not isinstance(items, list):
-            raise HTTPException(status_code=400, detail="items must be a list")
+        mode_raw = payload.get("mode")
+        mode = (str(mode_raw) if mode_raw is not None else "tree").lower()
+        if mode not in {"tree", "per-file", "flat", "bundle", "zip"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported save mode: {mode}")
+
+        items = payload.get("items")
+        if items is None:
+            items = []
+        if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
+            raise HTTPException(status_code=400, detail="items must be a list of objects")
 
         base_dir = Path(dir_raw).expanduser().resolve()
-        base_dir.mkdir(parents=True, exist_ok=True)
-        saved_paths: list[str] = []
-
-        if mode == "bundle":
-            bundle_path = base_dir / "_AI_BUNDLE.md"
-            parts: list[str] = []
-            for item in items:
-                rel = str(item.get("relativePath") or "document")
-                md = str(item.get("markdown") or "")
-                parts.append(f"## {rel}\n\n{md}".rstrip())
-            bundle_path.write_text("\n\n---\n\n".join(parts) + ("\n" if parts else ""), encoding="utf-8")
-            saved_paths.append(str(bundle_path))
-        elif mode == "zip":
-            zip_path = base_dir / "doc-slim-bundle.zip"
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for item in items:
-                    rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-                    zf.writestr(rel_md.as_posix(), str(item.get("markdown") or ""))
-            saved_paths.append(str(zip_path))
-        elif mode == "flat":
-            used_names: dict[str, int] = {}
-            for item in items:
-                rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-                stem = rel_md.stem
-                count = used_names.get(stem, 0) + 1
-                used_names[stem] = count
-                out_name = f"{stem}.md" if count == 1 else f"{stem}_{count}.md"
-                target = (base_dir / out_name).resolve()
-                if base_dir not in target.parents:
-                    raise HTTPException(status_code=400, detail="Unsafe output path")
-                target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
-                saved_paths.append(str(target))
-        else:
-            # "tree" / "per-file"
-            for item in items:
-                rel_md = _safe_markdown_relpath(str(item.get("relativePath") or "document.md"))
-                target = (base_dir / rel_md).resolve()
-                if base_dir not in target.parents and target != base_dir:
-                    raise HTTPException(status_code=400, detail="Unsafe output path")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(str(item.get("markdown") or ""), encoding="utf-8")
-                saved_paths.append(str(target))
+        saved_paths = await asyncio.to_thread(_save_local_sync, base_dir, mode, items)
 
         return {"savedPaths": saved_paths}
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -204,3 +205,122 @@ def test_convert_upload_endpoint() -> None:
     assert "col1\tcol2" in body["markdown"]
     assert body["beforeTokens"] >= 0
     assert body["afterTokens"] >= 0
+
+
+def test_malformed_json_and_schema_validation_return_400(tmp_path: Path) -> None:
+    token = "valid-token"
+    app = create_app(session_token=token)
+    client = TestClient(app)
+    headers = {"X-DocSlim-Token": token, "Content-Type": "application/json"}
+
+    # Malformed JSON on /api/convert/folder
+    res_bad_json_folder = client.post("/api/convert/folder", headers=headers, content=b"{not-json")
+    assert res_bad_json_folder.status_code == 400
+
+    # Non-dict JSON body on /api/save
+    res_list_body = client.post("/api/save", headers=headers, content=b"[]")
+    assert res_list_body.status_code == 400
+
+    # Unknown save mode on /api/save
+    res_bad_mode = client.post(
+        "/api/save",
+        headers={"X-DocSlim-Token": token},
+        json={"dir": str(tmp_path), "mode": "unknown-mode", "items": []},
+    )
+    assert res_bad_mode.status_code == 400
+
+    # Non-dict items element on /api/save
+    res_bad_items = client.post(
+        "/api/save",
+        headers={"X-DocSlim-Token": token},
+        json={"dir": str(tmp_path), "mode": "tree", "items": ["not-a-dict"]},
+    )
+    assert res_bad_items.status_code == 400
+
+    # Non-dict options on /api/convert/upload
+    res_bad_upload_opts = client.post(
+        "/api/convert/upload",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"options": "[]"},
+    )
+    assert res_bad_upload_opts.status_code == 400
+
+
+def test_save_rejects_traversal_and_windows_drive_paths(tmp_path: Path) -> None:
+    token = "valid-token"
+    app = create_app(session_token=token)
+    client = TestClient(app)
+
+    for bad_rel in ("../secret.txt", "sub/../../escape.txt", "C:foo.txt", "docs/file:ads.txt"):
+        res = client.post(
+            "/api/save",
+            headers={"X-DocSlim-Token": token},
+            json={
+                "dir": str(tmp_path / "out"),
+                "mode": "tree",
+                "items": [{"relativePath": bad_rel, "markdown": "bad"}],
+            },
+        )
+        assert res.status_code == 400, f"Expected 400 for {bad_rel}, got {res.status_code}"
+
+
+def test_save_dedups_same_stem_collisions_in_tree_and_zip(tmp_path: Path) -> None:
+    token = "valid-token"
+    app = create_app(session_token=token)
+    client = TestClient(app)
+
+    items = [
+        {"relativePath": "docs/report.pdf", "markdown": "PDF content"},
+        {"relativePath": "docs/report.docx", "markdown": "DOCX content"},
+    ]
+
+    # Tree mode
+    out_tree = tmp_path / "out_tree"
+    res_tree = client.post(
+        "/api/save",
+        headers={"X-DocSlim-Token": token},
+        json={"dir": str(out_tree), "mode": "tree", "items": items},
+    )
+    assert res_tree.status_code == 200
+    assert (out_tree / "docs" / "report.md").read_text(encoding="utf-8") == "PDF content"
+    assert (out_tree / "docs" / "report_2.md").read_text(encoding="utf-8") == "DOCX content"
+
+    # Zip mode
+    out_zip_dir = tmp_path / "out_zip"
+    res_zip = client.post(
+        "/api/save",
+        headers={"X-DocSlim-Token": token},
+        json={"dir": str(out_zip_dir), "mode": "zip", "items": items},
+    )
+    assert res_zip.status_code == 200
+    zip_path = out_zip_dir / "doc-slim-bundle.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        assert names == {"docs/report.md", "docs/report_2.md"}
+        assert zf.read("docs/report.md").decode("utf-8") == "PDF content"
+        assert zf.read("docs/report_2.md").decode("utf-8") == "DOCX content"
+
+
+def test_convert_folder_prunes_ignored_directories(tmp_path: Path) -> None:
+    token = "valid-token"
+    app = create_app(session_token=token)
+    client = TestClient(app)
+
+    input_dir = tmp_path / "proj"
+    (input_dir / ".git").mkdir(parents=True)
+    (input_dir / "node_modules" / "pkg").mkdir(parents=True)
+    (input_dir / "src").mkdir(parents=True)
+
+    (input_dir / ".git" / "config.txt").write_text("git", encoding="utf-8")
+    (input_dir / "node_modules" / "pkg" / "readme.txt").write_text("nm", encoding="utf-8")
+    (input_dir / "src" / "main.txt").write_text("hello", encoding="utf-8")
+
+    res = client.post(
+        "/api/convert/folder",
+        headers={"X-DocSlim-Token": token},
+        json={"path": str(input_dir)},
+    )
+    assert res.status_code == 200
+    rel_paths = [r["relativePath"] for r in res.json()["results"]]
+    assert rel_paths == ["src/main.txt"]

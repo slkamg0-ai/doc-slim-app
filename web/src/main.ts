@@ -15,8 +15,10 @@ import {
 } from './core/ir';
 import {
   LocalEngineClient,
+  LocalEngineError,
   parseTokenFromHash,
 } from './core/localClient';
+import { isIgnoredPath } from './parsers/registry';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -119,7 +121,33 @@ function updateLocalEngineUi(connected: boolean): void {
   saveLocalBtn.classList.toggle('hidden', !connected);
   localModalStatus.textContent = connected
     ? '로컬 엔진(127.0.0.1:8765)이 연결되었습니다. 대용량·OCR·HWP v5가 로컬로 자동 라우팅됩니다.'
-    : '로컬 엔진이 감지되지 않았습니다. 브라우저 전용 모드로 동작하며, doc-slim serve 실행 후 재확인할 수 있습니다.';
+    : '로컬 엔진이 감지되지 않았습니다. 브라우저 전용 모드로 동작하며, local-engine\\start-local.bat (또는 python -m uvicorn docslim.server:app --host 127.0.0.1 --port 8765) 실행 후 재확인할 수 있습니다.';
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 async function refreshLocalHealth(): Promise<void> {
@@ -286,13 +314,16 @@ async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<BatchInp
 
   const readEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
     if (entry.isFile) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isIgnoredPath(rel)) return;
       const fileEntry = entry as FileSystemFileEntry;
       const file = await new Promise<File>((resolve, reject) => {
         fileEntry.file(resolve, reject);
       });
-      const rel = prefix ? `${prefix}/${file.name}` : file.name;
       results.push({ file, relativePath: rel });
     } else if (entry.isDirectory) {
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isIgnoredPath(nextPrefix)) return;
       const dirEntry = entry as FileSystemDirectoryEntry;
       const reader = dirEntry.createReader();
       const entries: FileSystemEntry[] = [];
@@ -303,7 +334,6 @@ async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<BatchInp
         if (batch.length === 0) break;
         entries.push(...batch);
       }
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
       for (const child of entries) {
         await readEntry(child, nextPrefix);
       }
@@ -321,9 +351,11 @@ async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<BatchInp
   }
 
   for (const file of Array.from(dataTransfer.files ?? [])) {
+    const rel = file.webkitRelativePath || file.name;
+    if (isIgnoredPath(rel)) continue;
     results.push({
       file,
-      relativePath: file.webkitRelativePath || file.name,
+      relativePath: rel,
     });
   }
   return results;
@@ -364,25 +396,37 @@ dropzone.addEventListener('drop', async (e) => {
   e.preventDefault();
   dropzone.classList.remove('drag-active');
   if (!e.dataTransfer) return;
-  const inputs = await collectDroppedFiles(e.dataTransfer);
-  await processInputs(inputs);
+  try {
+    const inputs = await collectDroppedFiles(e.dataTransfer);
+    await processInputs(inputs);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '파일 드롭 처리 중 오류가 발생했습니다.');
+  }
 });
 
 fileInput.addEventListener('change', async () => {
   const files = Array.from(fileInput.files ?? []);
   fileInput.value = '';
-  await processInputs(files.map((file) => ({ file, relativePath: file.name })));
+  try {
+    await processInputs(files.map((file) => ({ file, relativePath: file.name })));
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '파일 처리 중 오류가 발생했습니다.');
+  }
 });
 
 folderInput.addEventListener('change', async () => {
   const files = Array.from(folderInput.files ?? []);
   folderInput.value = '';
-  await processInputs(
-    files.map((file) => ({
-      file,
-      relativePath: file.webkitRelativePath || file.name,
-    })),
-  );
+  try {
+    await processInputs(
+      files.map((file) => ({
+        file,
+        relativePath: file.webkitRelativePath || file.name,
+      })),
+    );
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '폴더 처리 중 오류가 발생했습니다.');
+  }
 });
 
 pickLocalFolderBtn.addEventListener('click', async (e) => {
@@ -410,6 +454,12 @@ pickLocalFolderBtn.addEventListener('click', async (e) => {
     renderAll();
     showToast(`로컬 폴더 ${batchItems.length}건 변환 완료`);
   } catch (err) {
+    if (err instanceof LocalEngineError && err.status === 401) {
+      showToast('인증 토큰이 필요합니다. 로컬 엔진 토큰을 입력해주세요.');
+      localTokenInput.value = localClient.getToken();
+      localModal.showModal();
+      return;
+    }
     showToast(err instanceof Error ? err.message : '로컬 폴더 변환 실패');
   }
 });
@@ -417,8 +467,8 @@ pickLocalFolderBtn.addEventListener('click', async (e) => {
 copyBundleBtn.addEventListener('click', async () => {
   const bundle = buildAiBundleMarkdown(batchItems);
   if (!bundle) return;
-  await navigator.clipboard.writeText(bundle);
-  showToast('AI 번들을 클립보드에 복사했습니다.');
+  const ok = await copyTextToClipboard(bundle);
+  showToast(ok ? 'AI 번들을 클립보드에 복사했습니다.' : '클립보드 복사에 실패했습니다.');
 });
 
 downloadBundleBtn.addEventListener('click', () => {
@@ -451,6 +501,12 @@ saveLocalBtn.addEventListener('click', async () => {
     );
     showToast(`로컬 폴더에 ${res.savedPaths.length}개 파일 저장 완료`);
   } catch (err) {
+    if (err instanceof LocalEngineError && err.status === 401) {
+      showToast('인증 토큰이 필요합니다. 로컬 엔진 토큰을 입력해주세요.');
+      localTokenInput.value = localClient.getToken();
+      localModal.showModal();
+      return;
+    }
     showToast(err instanceof Error ? err.message : '로컬 저장 실패');
   }
 });
@@ -474,8 +530,8 @@ tabBundle.addEventListener('click', () => {
 copyPreviewBtn.addEventListener('click', async () => {
   const text = previewCode.textContent ?? '';
   if (!text) return;
-  await navigator.clipboard.writeText(text);
-  showToast('미리보기 내용을 복사했습니다.');
+  const ok = await copyTextToClipboard(text);
+  showToast(ok ? '미리보기 내용을 복사했습니다.' : '클립보드 복사에 실패했습니다.');
 });
 
 downloadPreviewBtn.addEventListener('click', () => {

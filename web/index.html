@@ -184,7 +184,7 @@
         </div>
         <div class="modal-body">
           <p id="local-modal-status" class="modal-note">
-            로컬 엔진(<code>doc-slim serve</code>)이 실행 중이면 대용량 파일, 한국어 스캔 OCR, HWP v5 표 변환이 자동으로 활성화됩니다.
+            로컬 엔진(<code>local-engine\start-local.bat</code> 또는 <code>python -m uvicorn docslim.server:app --host 127.0.0.1 --port 8765</code>)이 실행 중이면 대용량 파일, 한국어 스캔 OCR, HWP v5 표 변환이 자동으로 활성화됩니다.
           </p>
           <label class="field">
             <span>인증 토큰 (X-DocSlim-Token)</span>

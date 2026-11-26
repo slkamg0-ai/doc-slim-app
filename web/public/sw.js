@@ -47,7 +47,14 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => cached);
+        .catch(async () => {
+          if (cached) return cached;
+          if (req.mode === 'navigate') {
+            const fallback = await caches.match('./index.html');
+            if (fallback) return fallback;
+          }
+          return Response.error();
+        });
       return cached || fetchPromise;
     }),
   );

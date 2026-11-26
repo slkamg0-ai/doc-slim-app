@@ -1,12 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import JSZip from 'jszip';
 import { DEFAULT_CONVERT_OPTIONS } from '../src/core/ir';
 import type { ConvertResult } from '../src/parsers/registry';
 import {
   buildAiBundleMarkdown,
+  buildZipArchive,
   runBatchConversion,
   type BatchItem,
 } from '../src/core/batch';
-import { shouldRouteToLocal } from '../src/core/localClient';
+import {
+  LocalEngineClient,
+  LocalEngineError,
+  shouldRouteToLocal,
+} from '../src/core/localClient';
 
 describe('Task 4: Batch Queue, AI Bundle, and Hybrid Routing', () => {
   it('test_batch_continues_after_single_file_error', async () => {
@@ -127,5 +133,63 @@ describe('Task 4: Batch Queue, AI Bundle, and Hybrid Routing', () => {
 
     expect(shouldRouteToLocal('.pdf', fiveMb, false)).toBe(false);
     expect(shouldRouteToLocal('.hwp', 1024, false)).toBe(false);
+  });
+
+  it('test_build_zip_archive_deduplicates_duplicate_paths', async () => {
+    const items: BatchItem[] = [
+      {
+        id: '1',
+        filename: 'report.md',
+        relativePath: 'docs/report.md',
+        sizeBytes: 100,
+        ext: '.md',
+        status: 'ok',
+        markdown: '# First',
+        beforeTokens: 10,
+        afterTokens: 5,
+        reductionPct: 50,
+      },
+      {
+        id: '2',
+        filename: 'Report.md',
+        relativePath: 'docs/Report.md',
+        sizeBytes: 100,
+        ext: '.md',
+        status: 'ok',
+        markdown: '# Second',
+        beforeTokens: 10,
+        afterTokens: 5,
+        reductionPct: 50,
+      },
+    ];
+
+    const blob = await buildZipArchive(items);
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const names = Object.values(zip.files)
+      .filter((f) => !f.dir)
+      .map((f) => f.name)
+      .sort();
+
+    expect(names).toEqual(['docs/Report_2.md', 'docs/report.md']);
+    expect(await zip.file('docs/report.md')!.async('string')).toBe('# First');
+    expect(await zip.file('docs/Report_2.md')!.async('string')).toBe('# Second');
+  });
+
+  it('test_local_client_pick_folder_throws_401_error', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('Invalid or missing X-DocSlim-Token', { status: 401 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const client = new LocalEngineClient('http://127.0.0.1:8765');
+      await expect(client.pickFolder()).rejects.toMatchObject({
+        name: 'LocalEngineError',
+        status: 401,
+      });
+      await expect(client.pickFolder()).rejects.toBeInstanceOf(LocalEngineError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
