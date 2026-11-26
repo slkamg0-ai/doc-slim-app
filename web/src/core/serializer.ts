@@ -111,7 +111,10 @@ function isToonEligible(
   }
   if (table.hasHeader === false) return false;
   if (grid.length < 2) return false;
-  return grid[0].length > 0 && grid[0].every((header) => header.length > 0);
+  return (
+    grid[0].length > 0 &&
+    grid[0].every((header) => header.length > 0 && !/[{},]/.test(header))
+  );
 }
 
 function renderTsv(grid: string[][]): string {
@@ -147,7 +150,7 @@ function formatToonValue(value: string): string {
 }
 
 function renderToon(grid: string[][]): string {
-  const headers = grid[0].map((h) => h.replace(/[{},]/g, '_'));
+  const headers = grid[0];
   const dataRows = grid.slice(1);
   const headerLine = `table[${dataRows.length}]{${headers.join(',')}}:`;
   const rowLines = dataRows.map(

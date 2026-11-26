@@ -109,6 +109,46 @@ describe('DocSlim Serializer & IR Contract', () => {
     const res = serializeDocIR(headerlessIr, { ...baseOptions, tableFormat: 'toon' });
     expect(res.markdown).toContain('```tsv');
     expect(res.markdown).not.toContain('table[');
+
+    const unevenIr: DocIR = {
+      blocks: [
+        {
+          type: 'table',
+          hasHeader: true,
+          rows: [
+            [{ text: '항목', isHeader: true }, { text: '금액', isHeader: true }, { text: '비고', isHeader: true }],
+            [{ text: '인건비' }, { text: '1000000' }],
+          ],
+        },
+      ],
+    };
+
+    const unevenRes = serializeDocIR(unevenIr, { ...baseOptions, tableFormat: 'toon' });
+    expect(unevenRes.markdown).toBe(
+      ['```tsv', '항목\t금액\t비고', '인건비\t1000000\t', '```'].join('\n'),
+    );
+  });
+
+  it('falls back from TOON to TSV verbatim when headers contain commas or braces', () => {
+    const ir: DocIR = {
+      blocks: [
+        {
+          type: 'table',
+          hasHeader: true,
+          rows: [
+            [{ text: '항목', isHeader: true }, { text: '금액(원, VAT별도)', isHeader: true }],
+            [{ text: '인건비' }, { text: '1000000' }],
+          ],
+        },
+      ],
+    };
+
+    const res = serializeDocIR(ir, { ...baseOptions, tableFormat: 'toon' });
+    expect(res.markdown).toBe(
+      ['```tsv', '항목\t금액(원, VAT별도)', '인건비\t1000000', '```'].join('\n'),
+    );
+    expect(res.markdown).not.toContain('table[');
+    expect(res.markdown).not.toContain('금액(원_ VAT별도)');
   });
 
   it('test_token_reduction_metrics', () => {
