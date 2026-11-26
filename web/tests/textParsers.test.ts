@@ -273,4 +273,32 @@ describe('Task 2: Browser Parsers — Text, Structured Data, Web, Email, EPUB, R
     expect(errRes.status).toBe('error');
     expect(errRes.statusNote).toBeTruthy();
   });
+
+  it('does not treat inline triple-backticks at start of line as a code fence', () => {
+    const md = [
+      '# Setup',
+      '',
+      '```npm install``` runs the setup',
+      '',
+      '## Next Heading',
+      '',
+      '| col | val |',
+      '| --- | --- |',
+      '| k | 1 |',
+    ].join('\n');
+
+    const ir = parseTextLike('readme.md', '.md', md);
+    expect(ir.blocks.some((b) => b.type === 'heading' && b.level === 2 && b.text === 'Next Heading')).toBe(true);
+    expect(ir.blocks.some((b) => b.type === 'table')).toBe(true);
+    expect(ir.blocks.some((b) => b.type === 'code')).toBe(false);
+  });
+
+  it('routes .env dotfile through text parser in convertFileInBrowser', async () => {
+    const envFile = new File(['API_PORT=8080\nAPP_NAME=doc-slim\n'], '.env', { type: 'text/plain' });
+    const res = await convertFileInBrowser(envFile, '.env', DEFAULT_CONVERT_OPTIONS);
+
+    expect(res.status).toBe('ok');
+    expect(res.markdown).toContain('API_PORT=8080');
+    expect(res.markdown).toContain('APP_NAME=doc-slim');
+  });
 });

@@ -123,9 +123,11 @@ export function isIgnoredPath(relativePath: string): boolean {
 
 function getExtension(filename: string): string {
   const clean = filename.split(/[\\/]/).pop() ?? filename;
-  const dotIdx = clean.lastIndexOf('.');
+  const lower = clean.toLowerCase();
+  if (TEXT_LIKE_EXTS.has(lower)) return lower;
+  const dotIdx = lower.lastIndexOf('.');
   if (dotIdx <= 0) return '';
-  return clean.slice(dotIdx).toLowerCase();
+  return lower.slice(dotIdx);
 }
 
 function buildResultFromIR(

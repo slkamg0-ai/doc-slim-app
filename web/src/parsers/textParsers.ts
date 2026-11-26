@@ -590,6 +590,14 @@ function isMarkdownTableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})\s*([a-zA-Z0-9_-]*)\s*$/;
+
+function isClosingFence(trimmedLine: string, openingFence: string): boolean {
+  const closeMatch = /^(`{3,}|~{3,})\s*$/.exec(trimmedLine);
+  if (!closeMatch) return false;
+  return closeMatch[1][0] === openingFence[0] && closeMatch[1].length >= openingFence.length;
+}
+
 function parseMarkdownToBlocks(rawText: string): DocBlock[] {
   const lines = stripBom(rawText).replace(/\r\n/g, '\n').split('\n');
   const blocks: DocBlock[] = [];
@@ -605,13 +613,13 @@ function parseMarkdownToBlocks(rawText: string): DocBlock[] {
     }
 
     // Fenced code block
-    const fenceMatch = /^(`{3,}|~{3,})\s*([a-zA-Z0-9_-]*)/.exec(trimmed);
+    const fenceMatch = FENCE_OPEN_RE.exec(trimmed);
     if (fenceMatch) {
       const fence = fenceMatch[1];
       const lang = fenceMatch[2] || undefined;
       i++;
       const codeLines: string[] = [];
-      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+      while (i < lines.length && !isClosingFence(lines[i].trim(), fence)) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -675,7 +683,7 @@ function parseMarkdownToBlocks(rawText: string): DocBlock[] {
       const curTrim = cur.trim();
       if (
         !curTrim ||
-        /^(`{3,}|~{3,})/.test(curTrim) ||
+        FENCE_OPEN_RE.test(curTrim) ||
         /^#{1,6}\s+/.test(curTrim) ||
         /^[-*+]\s+/.test(curTrim) ||
         /^\d+\.\s+/.test(curTrim) ||
